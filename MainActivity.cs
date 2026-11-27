@@ -2471,7 +2471,7 @@ public class MainActivity : Activity
 
         var tvDev = new TextView(this)
         {
-            Text = "تطوير: ياسر عثمان",
+            Text = "تطوير: ياسر عثمان\nالبريد:yaseerahmeedyosr314@gmail.com",
             TextSize = 11,
             Gravity = GravityFlags.Center
         };
