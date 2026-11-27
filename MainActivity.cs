@@ -1,0 +1,2983 @@
+#pragma warning disable CS0618, CA1416, CA1422
+
+using Android.App;
+using Android.Content;
+using Android.Content.PM;
+using Android.Graphics;
+using Android.Graphics.Drawables;
+using Android.OS;
+using Android.Provider;
+using Android.Text;
+using Android.Text.Method;
+using Android.Views;
+using Android.Widget;
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+
+namespace HalaqaAttendance;
+
+[Activity(Label = "محضر الحلقة المتكامل", MainLauncher = true, Exported = true, LaunchMode = LaunchMode.SingleTask)]
+[IntentFilter(new[] { Intent.ActionSend }, Categories = new[] { Intent.CategoryDefault }, DataMimeType = "text/plain")]
+public class MainActivity : Activity
+{
+    private const int ReqContactsImportCode = 101;
+    private const int ReqContactsAutoLinkCode = 102;
+    private const int ReqImportFileCode = 103;
+
+    private AppDatabase _db = null!;
+    private ISharedPreferences _prefs = null!;
+
+    private ScrollView[] _tabViews = new ScrollView[4];
+    private Button[] _tabButtons = new Button[4];
+    private int _currentTab = 0;
+
+    // تبويب 1: الكشف اليومي
+    private Button _btnDatePicker = null!;
+    private TextView _tvDailySummary = null!;
+    private TextView _tvLiveStatus = null!;
+    private Button _btnIgnoredShortcut = null!;
+    private Button[] _filterButtons = new Button[4];
+    private Button _btnSortMode = null!;
+    private string _statusFilter = "الكل"; // الكل | حاضر | مستأذن | غائب
+    private int _sortMode = 0; // 0: الحالة والاسم | 1: الوقت | 2: عدد الآيات | 3: الاسم أبجدياً
+    private static readonly string[] SortModeLabels =
+    {
+        "الترتيب: الحالة والاسم",
+        "الترتيب: وقت الإرسال",
+        "الترتيب: الأكثر آيات",
+        "الترتيب: الاسم (أ - ي)"
+    };
+    private LinearLayout _dailyCardsContainer = null!;
+    private string _selectedDate = DateTime.Now.ToString("yyyy-MM-dd");
+
+    // تبويب 2: الطلاب
+    private EditText _edtStudentSearch = null!;
+    private LinearLayout _studentsListContainer = null!;
+
+    // تبويب 3: التقارير والإجازات والمختبر
+    private Button _btnRangeStart = null!;
+    private Button _btnRangeEnd = null!;
+    private TextView _tvRangePreview = null!;
+    private Button _btnVacStart = null!;
+    private Button _btnVacEnd = null!;
+    private TextView _tvVacStatus = null!;
+    private TextView _tvTestResult = null!;
+    private string _rangeStart = new DateTime(DateTime.Now.Year, DateTime.Now.Month, 1).ToString("yyyy-MM-dd");
+    private string _rangeEnd = DateTime.Now.ToString("yyyy-MM-dd");
+
+    // تبويب 4: الإعدادات
+    private TextView _tvPermStatus = null!;
+    private TextView _tvBackupStatus = null!;
+    private Button _btnReviewIgnored = null!;
+    private Button _btnFormatStyle = null!;
+    private LinearLayout _fieldsListContainer = null!;
+
+    private static readonly string[] FormatStyleLabels =
+    {
+        "الزمر 1 إلى 50",
+        "الزمر (من 1 إلى 50)",
+        "الزمر (1 - 50)"
+    };
+
+    private int Dp(int dp) => (int)(dp * (Resources?.DisplayMetrics?.Density ?? 1f));
+    private bool IsEditMode => _prefs.GetBoolean("EnableDbEdit", false);
+    private bool IsDark => _prefs.GetBoolean("DarkMode", false);
+
+    // ألوان الثيم (فاتح / داكن)
+    private string ColBg => IsDark ? "#0F1117" : "#F4F6F8";
+    private string ColCard => IsDark ? "#191C26" : "#FFFFFF";
+    private string ColCardBorder => IsDark ? "#2A2E3D" : "#E0E0E0";
+    private string ColText => IsDark ? "#ECEFF4" : "#212121";
+    private string ColTextSub => IsDark ? "#A6B0C3" : "#455A64";
+    private string ColAccentTitle => IsDark ? "#81C784" : "#1B5E20";
+    private string ColHeaderBg => IsDark ? "#133A18" : "#1B5E20";
+    private string ColNavBg => IsDark ? "#151821" : "#FFFFFF";
+    private string ColTabActiveBg => IsDark ? "#1F3B26" : "#E8F5E9";
+    private string ColTabActiveTxt => IsDark ? "#81C784" : "#1B5E20";
+    private string ColTabIdleTxt => IsDark ? "#8B95A8" : "#616161";
+    private string ColStudentItemBg => IsDark ? "#202432" : "#F9FBE7";
+    private string ColStudentItemBorder => IsDark ? "#31374B" : "#DCEDC8";
+    private string ColInputBg => IsDark ? "#232736" : "#FAFAFA";
+    private string ColInputHint => IsDark ? "#7F889B" : "#757575";
+
+    private static string DisplayStatusLabel(string? status) =>
+        status == "حاضر" ? "حاضر" : (status == "مستأذن" || status == "غائب بعذر") ? "غائب بعذر" : "غائب";
+
+    private AlertDialog.Builder NewDialog() =>
+        new AlertDialog.Builder(this, IsDark
+            ? Android.Resource.Style.ThemeDeviceDefaultDialogAlert
+            : Android.Resource.Style.ThemeDeviceDefaultLightDialogAlert);
+
+    private void ShowToast(string msg, ToastLength length = ToastLength.Short) =>
+        Toast.MakeText(this, msg, length)?.Show();
+
+    private void ConfirmCriticalAction(string title, string message, string confirmLabel, Action onConfirmed)
+    {
+        NewDialog()
+            .SetTitle($"⚠️ {title}")
+            .SetMessage(message)
+            .SetPositiveButton(confirmLabel, (s, e) => onConfirmed())
+            .SetNegativeButton("إلغاء", (s, e) => { })
+            .Show();
+    }
+
+    protected override void OnCreate(Bundle? savedInstanceState)
+    {
+        base.OnCreate(savedInstanceState);
+        _db = new AppDatabase(this);
+        _prefs = GetSharedPreferences("HalaqaPrefs", FileCreationMode.Private)!;
+
+        if (Window?.DecorView != null)
+            Window.DecorView.LayoutDirection = LayoutDirection.Rtl;
+        Window?.SetStatusBarColor(Color.ParseColor(IsDark ? "#0B240E" : "#144A18"));
+
+        var root = new LinearLayout(this)
+        {
+            Orientation = Orientation.Vertical,
+            LayoutParameters = new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent)
+        };
+        root.SetBackgroundColor(Color.ParseColor(ColBg));
+
+        root.AddView(BuildTopHeader());
+
+        var contentHost = new FrameLayout(this)
+        {
+            LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f)
+        };
+
+        _tabViews[0] = BuildDailyTab();
+        _tabViews[1] = BuildStudentsTab();
+        _tabViews[2] = BuildReportsTab();
+        _tabViews[3] = BuildSettingsTab();
+
+        for (int i = 0; i < 4; i++)
+        {
+            _tabViews[i].Visibility = i == 0 ? ViewStates.Visible : ViewStates.Gone;
+            contentHost.AddView(_tabViews[i]);
+        }
+        root.AddView(contentHost);
+        root.AddView(BuildBottomNavBar());
+
+        SetContentView(root);
+        SwitchTab(0);
+        HandleIncomingShareIntent(Intent);
+    }
+
+    protected override void OnNewIntent(Intent? intent)
+    {
+        base.OnNewIntent(intent);
+        Intent = intent;
+        HandleIncomingShareIntent(intent);
+    }
+
+    protected override void OnResume()
+    {
+        base.OnResume();
+        RefreshCurrentTab();
+        UpdatePermissionBadge();
+        UpdateBackupBadge();
+        UpdateIgnoredBadges();
+    }
+
+    private void HandleIncomingShareIntent(Intent? intent)
+    {
+        if (intent?.Action == Intent.ActionSend && intent.Type == "text/plain")
+        {
+            string sharedText = intent.GetStringExtra(Intent.ExtraText) ?? "";
+            intent.SetAction(null);
+            if (!string.IsNullOrWhiteSpace(sharedText))
+                ImportBulkTextAndNotify(sharedText, "مشاركة من واتساب");
+        }
+    }
+
+    private void ImportBulkTextAndNotify(string rawText, string dialogTitle)
+    {
+        var cards = CardParser.SplitMultipleMessages(rawText);
+        if (cards.Count == 0)
+        {
+            ShowToast("لم يتم العثور على بطاقة حضور أو استئذان صالحة في النص", ToastLength.Long);
+            return;
+        }
+
+        ShowToast("⏳ جاري معالجة البطاقات في الخلفية...", ToastLength.Short);
+        Task.Run(() =>
+        {
+            var summary = new StringBuilder();
+            int count = 0;
+            int failed = 0;
+            string lastDateIso = _selectedDate;
+
+            var wDb = _db.WritableDatabase!;
+            wDb.BeginTransaction();
+            _db.BeginBatchCache();
+            try
+            {
+                foreach (var card in cards)
+                {
+                    try
+                    {
+                        var res = _db.ProcessAndRecordCard(this, card.Sender, card.CardText, card.Timestamp);
+                        if (!string.IsNullOrEmpty(res.Status))
+                        {
+                            count++;
+                            lastDateIso = res.DateIso;
+                            if (count <= 35)
+                            {
+                                string warnTag = res.ProcessedFields.ContainsKey(AppDatabase.WarningFieldKey) ? " ⚠️" : "";
+                                summary.AppendLine($"• {res.StudentName} ({DisplayStatusLabel(res.Status)}) - {res.DateIso}{warnTag}");
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        failed++;
+                    }
+                }
+                _db.TrimIgnoredMessages();
+                wDb.SetTransactionSuccessful();
+            }
+            finally
+            {
+                _db.EndBatchCache();
+                wDb.EndTransaction();
+            }
+
+            int queued = _db.GetIgnoredMessagesCount();
+            string queuedNote = queued > 0 ? $"\n\n📥 توجد {queued} رسالة في صندوق المراجعة." : "";
+            string failNote = failed > 0 ? $"\n⚠️ تم تجاوز {failed} بطاقة متعذرة بأمان." : "";
+            string bodyMsg = count > 35
+                ? $"تم تسجيل {count} بطاقة بنجاح.{failNote}{queuedNote}"
+                : (summary.ToString().TrimEnd() + failNote + queuedNote);
+
+            RunOnUiThread(() =>
+            {
+                _selectedDate = lastDateIso;
+                SwitchTab(0);
+                NewDialog()
+                    .SetTitle($"{dialogTitle} (تم تسجيل {count})")
+                    .SetMessage(bodyMsg)
+                    .SetPositiveButton("حسناً", (s, e) => { })
+                    .Show();
+            });
+        });
+    }
+
+    private void PasteFromClipboardAndImport()
+    {
+        var clipboard = GetSystemService(ClipboardService) as Android.Content.ClipboardManager;
+        var primaryClip = clipboard?.PrimaryClip;
+        string clipText = (primaryClip != null && primaryClip.ItemCount > 0)
+            ? (primaryClip.GetItemAt(0)?.CoerceToText(this) ?? "")
+            : "";
+
+        if (string.IsNullOrWhiteSpace(clipText))
+        {
+            ShowToast("الحافظة فارغة — انسخ رسالة أو أكثر أولاً", ToastLength.Long);
+            return;
+        }
+
+        ImportBulkTextAndNotify(clipText, "التسجيل من الحافظة");
+    }
+
+    public override void OnRequestPermissionsResult(int requestCode, string[] permissions, Permission[] grantResults)
+    {
+        base.OnRequestPermissionsResult(requestCode, permissions, grantResults);
+        bool granted = grantResults.Length > 0 && grantResults[0] == Permission.Granted;
+        if (!granted)
+        {
+            ShowToast("يجب منح صلاحية جهات الاتصال لتنفيذ هذه الميزة");
+            return;
+        }
+
+        if (requestCode == ReqContactsImportCode) OpenContactsImportDialog();
+        else if (requestCode == ReqContactsAutoLinkCode) RunAutoLinkContacts();
+    }
+
+    private bool IsSqliteDatabaseUri(Android.Net.Uri uri)
+    {
+        try
+        {
+            using var s = ContentResolver?.OpenInputStream(uri);
+            if (s == null) return false;
+            byte[] buf = new byte[16];
+            int n = s.Read(buf, 0, buf.Length);
+            return n >= 15 && Encoding.ASCII.GetString(buf, 0, 15) == "SQLite format 3";
+        }
+        catch { return false; }
+    }
+
+    protected override void OnActivityResult(int requestCode, Result resultCode, Intent? data)
+    {
+        base.OnActivityResult(requestCode, resultCode, data);
+        var fileUri = data?.Data;
+        if (requestCode == ReqImportFileCode && resultCode == Result.Ok && fileUri != null)
+        {
+            if (IsSqliteDatabaseUri(fileUri))
+            {
+                ConfirmCriticalAction(
+                    "تأكيد استعادة قاعدة البيانات",
+                    "الملف المختار هو نسخة احتياطية لقاعدة البيانات (.db).\nسيتم استبدال جميع البيانات والسجلات الحالية بالكامل بمحتوى هذه النسخة.\n\nهل تريد المتابعة؟",
+                    "نعم، استبدل واستعد",
+                    () => ProcessSelectedImportFile(fileUri));
+                return;
+            }
+
+            ProcessSelectedImportFile(fileUri);
+        }
+    }
+
+    private void ProcessSelectedImportFile(Android.Net.Uri fileUri)
+    {
+        ShowToast("⏳ جاري قراءة وتحليل الملف...", ToastLength.Short);
+        Task.Run(() =>
+        {
+            var payload = ExcelImporter.AnalyzeUriForImport(this, _db, fileUri, _selectedDate);
+            RunOnUiThread(() =>
+            {
+                if (payload.IsHandledDirectly)
+                {
+                    RefreshCurrentTab();
+                    NewDialog()
+                        .SetTitle("نتيجة الاستيراد")
+                        .SetMessage(payload.DirectMessage)
+                        .SetPositiveButton("حسناً", (s, e) => { })
+                        .Show();
+                    return;
+                }
+
+                if (payload.IsWhatsAppChat && payload.UnregisteredStudents.Count > 0)
+                {
+                    ShowUnregisteredStudentsSelectionDialog(payload.WaCards, payload.UnregisteredStudents);
+                }
+                else
+                {
+                    RunWhatsAppCardsBatchInBackground(payload.WaCards, new List<UnregisteredCandidate>());
+                }
+            });
+        });
+    }
+
+    private void ShowUnregisteredStudentsSelectionDialog(
+        List<WhatsAppChatImporter.ExtractedChatCard> waCards,
+        List<UnregisteredCandidate> candidates)
+    {
+        var selectedNames = new HashSet<string>(candidates.Select(c => c.Name));
+        var checkBoxes = new List<(CheckBox Cb, string Name)>();
+
+        var root = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        root.SetPadding(Dp(14), Dp(10), Dp(14), Dp(10));
+
+        var tvHint = new TextView(this)
+        {
+            Text = $"تم العثور على {candidates.Count} اسم غير مسجّل في قائمة الطلاب ضمن المحادثة. حدّد من تريد إضافته:",
+            TextSize = 13
+        };
+        tvHint.SetTextColor(Color.ParseColor(ColTextSub));
+        root.AddView(tvHint);
+
+        var actionRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        actionRow.SetPadding(0, Dp(6), 0, Dp(6));
+
+        var btnAll = MakeSmallBtn("تحديد الكل", IsDark ? "#1F3B26" : "#E8F5E9", ColAccentTitle);
+        btnAll.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { LeftMargin = Dp(4) };
+
+        var btnNone = MakeSmallBtn("إلغاء الكل", IsDark ? "#2A2E3D" : "#ECEFF1", ColText);
+        btnNone.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { RightMargin = Dp(4) };
+
+        actionRow.AddView(btnAll);
+        actionRow.AddView(btnNone);
+        root.AddView(actionRow);
+
+        var listScroll = new ScrollView(this)
+        {
+            LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(320))
+        };
+        var checkBoxHost = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        listScroll.AddView(checkBoxHost);
+
+        foreach (var cand in candidates)
+        {
+            var cb = new CheckBox(this)
+            {
+                Text = $"{cand.Name}  ({cand.CardCount} بطاقة)",
+                Checked = true,
+                TextSize = 14
+            };
+            cb.SetTextColor(Color.ParseColor(ColText));
+            cb.SetPadding(0, Dp(4), 0, Dp(4));
+            cb.CheckedChange += (s, e) =>
+            {
+                if (e.IsChecked) selectedNames.Add(cand.Name);
+                else selectedNames.Remove(cand.Name);
+            };
+            checkBoxes.Add((cb, cand.Name));
+            checkBoxHost.AddView(cb);
+        }
+
+        btnAll.Click += (s, e) =>
+        {
+            selectedNames.Clear();
+            foreach (var item in checkBoxes)
+            {
+                item.Cb.Checked = true;
+                selectedNames.Add(item.Name);
+            }
+        };
+
+        btnNone.Click += (s, e) =>
+        {
+            selectedNames.Clear();
+            foreach (var item in checkBoxes)
+                item.Cb.Checked = false;
+        };
+
+        root.AddView(listScroll);
+
+        NewDialog()
+            .SetTitle("👥 إضافة غير المسجلين إلى الطلاب")
+            .SetView(root)
+            .SetPositiveButton("اعتماد وإضافة المحددين", (s, e) =>
+            {
+                var chosen = candidates.Where(c => selectedNames.Contains(c.Name)).ToList();
+                RunWhatsAppCardsBatchInBackground(waCards, chosen);
+            })
+            .SetNeutralButton("تسجيل البطاقات دون إضافة", (s, e) =>
+            {
+                RunWhatsAppCardsBatchInBackground(waCards, new List<UnregisteredCandidate>());
+            })
+            .SetNegativeButton("إلغاء", (s, e) => { })
+            .Show();
+    }
+
+    private void RunWhatsAppCardsBatchInBackground(
+        List<WhatsAppChatImporter.ExtractedChatCard> waCards,
+        List<UnregisteredCandidate> studentsToAdd)
+    {
+        ShowToast($"⏳ جاري استيراد {waCards.Count} بطاقة مرتّبة زمنياً...", ToastLength.Short);
+        Task.Run(() =>
+        {
+            var (_, _, _, summaryMsg) = WhatsAppChatImporter.ImportCardsBatch(this, _db, waCards, studentsToAdd);
+            RunOnUiThread(() =>
+            {
+                RefreshCurrentTab();
+                NewDialog()
+                    .SetTitle("نتيجة استيراد المحادثة")
+                    .SetMessage(summaryMsg)
+                    .SetPositiveButton("حسناً", (s, e) => { })
+                    .Show();
+            });
+        });
+    }
+
+    private void LaunchFileImportPicker()
+    {
+        var intent = new Intent(Intent.ActionOpenDocument);
+        intent.AddCategory(Intent.CategoryOpenable);
+        intent.SetType("*/*");
+        intent.PutExtra(Intent.ExtraMimeTypes, new[]
+        {
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "text/csv",
+            "text/comma-separated-values",
+            "text/plain",
+            "application/x-sqlite3",
+            "application/octet-stream"
+        });
+        StartActivityForResult(intent, ReqImportFileCode);
+    }
+
+    private View BuildTopHeader()
+    {
+        var header = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        header.SetBackgroundColor(Color.ParseColor(ColHeaderBg));
+        header.SetPadding(Dp(16), Dp(14), Dp(16), Dp(12));
+
+        var tvTitle = new TextView(this) { Text = "🕌 محضر الحلقة القرآنية المتكامل", TextSize = 18 };
+        tvTitle.SetTextColor(Color.White);
+        tvTitle.SetTypeface(Typeface.DefaultBold, TypefaceStyle.Bold);
+
+        DateTime now = DateTime.Now;
+        var tvDates = new TextView(this)
+        {
+            Text = $"📅 {ArabicHelper.GetArabicDayName(now)}، {ArabicHelper.ToHijriFull(now)}  |  {now:yyyy/MM/dd} م",
+            TextSize = 13
+        };
+        tvDates.SetTextColor(Color.ParseColor("#C8E6C9"));
+        tvDates.SetPadding(0, Dp(4), 0, 0);
+
+        header.AddView(tvTitle);
+        header.AddView(tvDates);
+        return header;
+    }
+
+    private View BuildBottomNavBar()
+    {
+        var nav = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        nav.SetBackgroundColor(Color.ParseColor(ColNavBg));
+        nav.Elevation = Dp(8);
+        nav.SetPadding(Dp(4), Dp(4), Dp(4), Dp(4));
+
+        string[] labels = { "📋\nالكشف", "👥\nالطلاب", "📊\nالتقارير", "⚙️\nالإعدادات" };
+        for (int i = 0; i < 4; i++)
+        {
+            int idx = i;
+            var btn = new Button(this)
+            {
+                Text = labels[i],
+                TextSize = 12,
+                LayoutParameters = new LinearLayout.LayoutParams(0, Dp(56), 1f)
+            };
+            btn.SetAllCaps(false);
+            btn.SetPadding(0, Dp(4), 0, Dp(4));
+            btn.Click += (s, e) => SwitchTab(idx);
+            _tabButtons[i] = btn;
+            nav.AddView(btn);
+        }
+        return nav;
+    }
+
+    private void SwitchTab(int index)
+    {
+        _currentTab = index;
+        for (int i = 0; i < 4; i++)
+        {
+            _tabViews[i].Visibility = i == index ? ViewStates.Visible : ViewStates.Gone;
+            bool active = i == index;
+            var bg = new GradientDrawable();
+            bg.SetCornerRadius(Dp(10));
+            bg.SetColor(active ? Color.ParseColor(ColTabActiveBg) : Color.Transparent);
+            _tabButtons[i].Background = bg;
+            _tabButtons[i].SetTextColor(Color.ParseColor(active ? ColTabActiveTxt : ColTabIdleTxt));
+            _tabButtons[i].SetTypeface(null, active ? TypefaceStyle.Bold : TypefaceStyle.Normal);
+        }
+        RefreshCurrentTab();
+    }
+
+    private void RefreshCurrentTab()
+    {
+        UpdateIgnoredBadges();
+        if (_currentTab == 0) RefreshDailySheet();
+        else if (_currentTab == 1) RefreshStudentsList();
+        else if (_currentTab == 2) UpdateVacationStatusLabel();
+        else if (_currentTab == 3) { UpdatePermissionBadge(); UpdateBackupBadge(); RefreshFieldsList(); UpdateFormatStyleButton(); }
+    }
+
+    // ============================================================
+    // التبويب 1: الكشف اليومي + التصفية والفرز + إعادة التحليل + نسخ ملخص اليوم
+    // ============================================================
+    private ScrollView BuildDailyTab()
+    {
+        var scroll = new ScrollView(this);
+        var container = MakePageLayout();
+
+        var dateCard = MakeCard();
+        var navRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+
+        var btnPrev = MakeSmallBtn("◀ السابق", IsDark ? "#2A2E3D" : "#E0E0E0", ColText);
+        btnPrev.Click += (s, e) => ShiftSelectedDate(-1);
+
+        _btnDatePicker = MakeSmallBtn("", "#1B5E20", "#FFFFFF");
+        _btnDatePicker.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { LeftMargin = Dp(6), RightMargin = Dp(6) };
+        _btnDatePicker.Click += (s, e) => ShowDatePicker(_selectedDate, d => { _selectedDate = d; RefreshDailySheet(); });
+
+        var btnNext = MakeSmallBtn("التالي ▶", IsDark ? "#2A2E3D" : "#E0E0E0", ColText);
+        btnNext.Click += (s, e) => ShiftSelectedDate(1);
+
+        navRow.AddView(btnPrev);
+        navRow.AddView(_btnDatePicker);
+        navRow.AddView(btnNext);
+        dateCard.AddView(navRow);
+
+        var quickRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        quickRow.SetPadding(0, Dp(6), 0, 0);
+
+        var btnToday = MakeSmallBtn("📅 اليوم", "#388E3C", "#FFFFFF");
+        btnToday.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { LeftMargin = Dp(4) };
+        btnToday.Click += (s, e) => { _selectedDate = DateTime.Now.ToString("yyyy-MM-dd"); RefreshDailySheet(); };
+
+        var btnRemind = MakeSmallBtn("📢 تذكير المتأخرين", "#E65100", "#FFFFFF");
+        btnRemind.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1.3f) { RightMargin = Dp(4) };
+        btnRemind.Click += (s, e) => ShareLateStudentsReminder();
+
+        quickRow.AddView(btnToday);
+        quickRow.AddView(btnRemind);
+        dateCard.AddView(quickRow);
+
+        var btnCopySummary = MakeActionBtn("📝 نسخ ملخص اليوم للواتساب", "#2E7D32");
+        btnCopySummary.Click += (s, e) => CopyDailySummaryToClipboard();
+        dateCard.AddView(btnCopySummary);
+
+        var btnPasteBulk = MakeActionBtn("📋 لصق وتسجيل تقارير من الحافظة", "#0277BD");
+        btnPasteBulk.Click += (s, e) => PasteFromClipboardAndImport();
+        dateCard.AddView(btnPasteBulk);
+
+        var btnReanalyzeDay = MakeSmallBtn("🔄 إعادة تنسيق وربط سجلات اليوم", IsDark ? "#1E293B" : "#E8EAF6", IsDark ? "#93C5FD" : "#1A237E");
+        btnReanalyzeDay.Click += (s, e) => ReanalyzeSelectedDayRecords();
+        dateCard.AddView(btnReanalyzeDay);
+
+        _tvDailySummary = new TextView(this) { TextSize = 14 };
+        _tvDailySummary.SetPadding(0, Dp(8), 0, 0);
+        _tvDailySummary.SetTextColor(Color.ParseColor(ColText));
+        dateCard.AddView(_tvDailySummary);
+
+        _tvLiveStatus = new TextView(this) { TextSize = 12 };
+        _tvLiveStatus.SetPadding(0, Dp(4), 0, 0);
+        _tvLiveStatus.SetTextColor(Color.ParseColor(ColTextSub));
+        dateCard.AddView(_tvLiveStatus);
+
+        var filterRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        filterRow.SetPadding(0, Dp(8), 0, 0);
+        string[] filterNames = { "الكل", "حاضر", "مستأذن", "غائب" };
+        string[] filterLabels = { "الكل", "✅ حاضر", "🟡 بعذر", "❌ غائب" };
+        for (int i = 0; i < 4; i++)
+        {
+            string fVal = filterNames[i];
+            int idx = i;
+            var fBtn = MakeSmallBtn(filterLabels[i], IsDark ? "#232736" : "#ECEFF1", ColText);
+            fBtn.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f)
+            {
+                LeftMargin = i > 0 ? Dp(3) : 0,
+                RightMargin = i < 3 ? Dp(3) : 0
+            };
+            fBtn.Click += (s, e) => { _statusFilter = fVal; UpdateFilterButtonsStyle(); RefreshDailySheet(); };
+            _filterButtons[idx] = fBtn;
+            filterRow.AddView(fBtn);
+        }
+        dateCard.AddView(filterRow);
+
+        _btnSortMode = MakeSmallBtn(SortModeLabels[_sortMode], IsDark ? "#263238" : "#E3F2FD", IsDark ? "#90CAF9" : "#0D47A1");
+        _btnSortMode.Click += (s, e) =>
+        {
+            _sortMode = (_sortMode + 1) % SortModeLabels.Length;
+            _btnSortMode.Text = SortModeLabels[_sortMode];
+            RefreshDailySheet();
+        };
+        dateCard.AddView(_btnSortMode);
+
+        UpdateFilterButtonsStyle();
+
+        _btnIgnoredShortcut = MakeActionBtn("", "#6A1B9A");
+        _btnIgnoredShortcut.Visibility = ViewStates.Gone;
+        _btnIgnoredShortcut.Click += (s, e) => OpenIgnoredMessagesDialog();
+        dateCard.AddView(_btnIgnoredShortcut);
+
+        container.AddView(dateCard);
+
+        _dailyCardsContainer = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        container.AddView(_dailyCardsContainer);
+
+        scroll.AddView(container);
+        return scroll;
+    }
+
+    private void ReanalyzeSelectedDayRecords()
+    {
+        var dayRecords = _db.GetAttendanceByDate(_selectedDate).Values.ToList();
+        if (dayRecords.Count == 0)
+        {
+            ShowToast("لا توجد سجلات في اليوم المحدد لإعادة تنسيقها");
+            return;
+        }
+
+        int formatStyle = _prefs.GetInt("RecitationFormatStyle", 0);
+        bool overrideSheikh = _prefs.GetBoolean("OverrideSheikh", false);
+        string fixedSheikh = _prefs.GetString("FixedSheikhName", "")?.Trim() ?? "";
+        string[] quranFields = { "التسميع", "التلقين", "المراجعة الفردية", "المراجعة الجماعية" };
+
+        int updated = 0;
+        foreach (var rec in dayRecords)
+        {
+            var matched = _db.FindMatchingStudent(this, rec.StudentPhone, rec.StudentName);
+            string finalName = matched?.Name ?? rec.StudentName;
+            string finalPhone = (matched != null && !string.IsNullOrEmpty(matched.Phone)) ? matched.Phone : rec.StudentPhone;
+            string newKey = AppDatabase.MakeStudentKey(finalPhone, finalName);
+
+            var prev = _db.GetLastRecitationBeforeDate(newKey, finalName, _selectedDate);
+            var fields = new Dictionary<string, string>(rec.Fields)
+            {
+                ["الاسم"] = finalName
+            };
+
+            int verses = rec.RecitedVerses;
+            string warning = "";
+
+            if (rec.Status == "حاضر")
+            {
+                foreach (var qf in quranFields)
+                {
+                    if (fields.TryGetValue(qf, out var rawVal) && !string.IsNullOrWhiteSpace(rawVal) && rawVal != "لم يُحدد")
+                    {
+                        string cleanInput = QuranParser.StripTrailingSummaryTag(rawVal);
+                        bool isTasmee = (qf == "التسميع");
+                        var parsed = QuranParser.ParseQuranEntry(cleanInput, prev.SurahIdx, prev.LastVerse, formatStyle, validateProgression: isTasmee);
+                        string formatted = parsed.FormattedText;
+
+                        if (qf == "المراجعة الفردية" || qf == "المراجعة الجماعية")
+                        {
+                            string tag = QuranParser.SummarizeSurahRangeText(cleanInput);
+                            if (!string.IsNullOrEmpty(tag) && !formatted.Contains(tag))
+                                formatted = $"{formatted} [{tag}]";
+                        }
+
+                        fields[qf] = formatted;
+                        if (isTasmee)
+                        {
+                            verses = parsed.VerseCount;
+                            warning = parsed.Warning;
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(warning))
+                    fields[AppDatabase.WarningFieldKey] = warning;
+                else
+                    fields.Remove(AppDatabase.WarningFieldKey);
+            }
+
+            if (overrideSheikh && !string.IsNullOrWhiteSpace(fixedSheikh))
+                fields["شيخ الحلقة"] = fixedSheikh;
+
+            if (newKey != rec.StudentKey)
+                _db.WritableDatabase!.Delete("Attendance", "StudentKey = ? AND RecordDate = ?", new[] { rec.StudentKey, _selectedDate });
+
+            _db.SaveAttendanceRow(newKey, finalPhone, finalName, rec.Status, _selectedDate, rec.HijriDate, rec.RecordTime, fields, verses);
+            _db.RecalculateStudentProgress(newKey, finalName);
+            updated++;
+        }
+
+        RefreshDailySheet();
+        ShowToast($"✅ تم تحديث وإعادة تنسيق {updated} سجل لليوم المحدد", ToastLength.Long);
+    }
+
+    private void UpdateFilterButtonsStyle()
+    {
+        string[] filterNames = { "الكل", "حاضر", "مستأذن", "غائب" };
+        for (int i = 0; i < 4; i++)
+        {
+            if (_filterButtons[i] == null) continue;
+            bool active = _statusFilter == filterNames[i];
+            var bg = new GradientDrawable();
+            bg.SetCornerRadius(Dp(8));
+            bg.SetColor(active ? Color.ParseColor("#1B5E20") : Color.ParseColor(IsDark ? "#232736" : "#ECEFF1"));
+            _filterButtons[i].Background = bg;
+            _filterButtons[i].SetTextColor(active ? Color.White : Color.ParseColor(ColText));
+            _filterButtons[i].SetTypeface(null, active ? TypefaceStyle.Bold : TypefaceStyle.Normal);
+        }
+    }
+
+    private string BuildDailyWhatsAppSummary(string targetDate)
+    {
+        var students = _db.GetAllStudents();
+        var attendance = _db.GetAttendanceByDate(targetDate);
+        var fields = _db.GetDynamicFields().Where(f => f != "الاسم" && f != "التاريخ" && f != "اليوم").ToList();
+        string hijri = ArabicHelper.ToHijriFromIso(targetDate);
+
+        var sb = new StringBuilder();
+        sb.AppendLine("📊 *كشف الحضور والإنجاز اليومي*");
+        sb.AppendLine($"📅 *{hijri}*  |  ({targetDate})");
+        sb.AppendLine("•┈┈┈┈• 🔏 ♾️ 🔏 •┈┈┈┈•\n");
+
+        sb.AppendLine("✅ *الحاضرون وإنجازاتهم:*");
+        var presentList = attendance.Values.Where(r => r.Status == "حاضر").OrderBy(r => r.StudentName).ToList();
+        int c = 0;
+        foreach (var rec in presentList)
+        {
+            c++;
+            sb.AppendLine($"{c}. *{rec.StudentName}*");
+            foreach (var f in fields.Where(x => x != "السبب"))
+            {
+                if (rec.Fields.TryGetValue(f, out var val) && !string.IsNullOrWhiteSpace(val) && val != "لم يُحدد")
+                    sb.AppendLine($"   ▫ {f}: {val}");
+            }
+            if (c < presentList.Count)
+                sb.AppendLine("──────────");
+        }
+        if (c == 0) sb.AppendLine("لا يوجد حضور مسجل.");
+
+        sb.AppendLine("\n🟡 *الغائبون بعذر:*");
+        int ex = 0;
+        foreach (var rec in attendance.Values.Where(r => r.Status == "مستأذن").OrderBy(r => r.StudentName))
+        {
+            ex++;
+            string reason = rec.Fields.TryGetValue("السبب", out var r) && !string.IsNullOrWhiteSpace(r) ? $" | السبب: {r}" : "";
+            sb.AppendLine($"{ex}. *{rec.StudentName}*{reason}");
+        }
+        if (ex == 0) sb.AppendLine("لا يوجد غائبون بعذر.");
+
+        sb.AppendLine("\n❌ *الغائبون:*");
+        int ab = 0;
+        foreach (var rec in attendance.Values.Where(r => r.Status == "غائب").OrderBy(r => r.StudentName))
+        {
+            ab++;
+            string reason = rec.Fields.TryGetValue("السبب", out var r) && !string.IsNullOrWhiteSpace(r) ? $" | السبب: {r}" : "";
+            sb.AppendLine($"{ab}. {rec.StudentName}{reason}");
+        }
+        foreach (var st in students.Where(s => !attendance.ContainsKey(s.StudentKey)))
+        {
+            ab++;
+            sb.AppendLine($"{ab}. {st.Name}");
+        }
+        if (ab == 0) sb.AppendLine("لا يوجد غياب ولله الحمد.");
+
+        return sb.ToString().TrimEnd();
+    }
+
+    private void CopyDailySummaryToClipboard()
+    {
+        string summary = BuildDailyWhatsAppSummary(_selectedDate);
+        var clip = GetSystemService(ClipboardService) as Android.Content.ClipboardManager;
+        if (clip != null)
+        {
+            clip.PrimaryClip = ClipData.NewPlainText("DailySummary", summary);
+            ShowToast("✅ تم نسخ ملخص اليوم — الصقه مباشرة في الواتساب", ToastLength.Long);
+        }
+    }
+
+    private void OpenWhatsAppChatWithPhone(string phone, string messageText, string fallbackChooserTitle)
+    {
+        string cleanPhone = ArabicHelper.CleanPhone(phone);
+        if (cleanPhone.Length >= 9)
+        {
+            try
+            {
+                string encoded = Android.Net.Uri.Encode(messageText) ?? "";
+                var waIntent = new Intent(Intent.ActionView, Android.Net.Uri.Parse($"https://wa.me/{cleanPhone}?text={encoded}"));
+                StartActivity(waIntent);
+                return;
+            }
+            catch { }
+        }
+
+        var sendIntent = new Intent(Intent.ActionSend);
+        sendIntent.SetType("text/plain");
+        sendIntent.PutExtra(Intent.ExtraText, messageText);
+        StartActivity(Intent.CreateChooser(sendIntent, fallbackChooserTitle));
+    }
+
+    private void SendRecitationWarningToStudent(string studentName, string phone, string warningText)
+    {
+        string msg = $"السلام عليكم أخي {studentName}،\n⚠️ {warningText}\nيرجى المراجعة والتصحيح، جزاك الله خيراً.";
+        OpenWhatsAppChatWithPhone(phone, msg, "إرسال تنبيه التسميع");
+    }
+
+    private void ShareLateStudentsReminder()
+    {
+        var students = _db.GetAllStudents();
+        var attendance = _db.GetAttendanceByDate(_selectedDate);
+        var late = students.Where(s => !attendance.ContainsKey(s.StudentKey)).ToList();
+
+        if (late.Count == 0)
+        {
+            ShowToast("جميع الطلاب المسجلين أرسلوا تقاريرهم اليوم بحمد الله", ToastLength.Long);
+            return;
+        }
+
+        string hijri = ArabicHelper.ToHijriFromIso(_selectedDate);
+        var sb = new StringBuilder();
+        sb.AppendLine("تنبيه قبل إغلاق كشف اليوم");
+        sb.AppendLine($"التاريخ: {hijri} ({_selectedDate})");
+        sb.AppendLine("\nالطلاب الذين لم تصل تقاريرهم حتى الآن:");
+        for (int i = 0; i < late.Count; i++)
+            sb.AppendLine($"{i + 1}. {late[i].Name}");
+        sb.AppendLine("\nيرجى المبادرة بإرسال بطاقة الحضور أو الاستئذان.");
+
+        string msg = sb.ToString();
+        var clip = GetSystemService(ClipboardService) as Android.Content.ClipboardManager;
+        if (clip != null)
+            clip.PrimaryClip = ClipData.NewPlainText("LateReminder", msg);
+
+        var sendIntent = new Intent(Intent.ActionSend);
+        sendIntent.SetType("text/plain");
+        sendIntent.PutExtra(Intent.ExtraText, msg);
+        StartActivity(Intent.CreateChooser(sendIntent, "إرسال تذكير المتأخرين"));
+    }
+
+    private void ShiftSelectedDate(int days)
+    {
+        if (DateTime.TryParseExact(_selectedDate, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt))
+        {
+            _selectedDate = dt.AddDays(days).ToString("yyyy-MM-dd");
+            RefreshDailySheet();
+        }
+    }
+
+    private class DailyDisplayRow
+    {
+        public string Key { get; set; } = "";
+        public string Phone { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string Status { get; set; } = "غائب";
+        public string Time { get; set; } = "";
+        public int Verses { get; set; } = 0;
+        public AttendanceRecord? Record { get; set; }
+    }
+
+    private void RefreshDailySheet()
+    {
+        string hijri = ArabicHelper.ToHijriFromIso(_selectedDate);
+        var offDays = AppDatabase.GetOffDays(_prefs);
+        bool isOff = AppDatabase.IsOffDay(_selectedDate, offDays, _prefs);
+        string dayName = DateTime.TryParseExact(_selectedDate, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt)
+            ? ArabicHelper.GetArabicDayName(dt) : "";
+        _btnDatePicker.Text = $"{dayName}{(isOff ? " (إجازة)" : "")} - {hijri}\n({_selectedDate})";
+
+        var students = _db.GetAllStudents();
+        var attendance = _db.GetAttendanceByDate(_selectedDate);
+        var fields = _db.GetDynamicFields();
+        var absenceStreaks = _db.ComputeConsecutiveAbsencesUpTo(_selectedDate, students, offDays, _prefs);
+
+        int present = attendance.Values.Count(r => r.Status == "حاضر");
+        int excused = attendance.Values.Count(r => r.Status == "مستأذن");
+        int absent = students.Count(s => !attendance.ContainsKey(s.StudentKey))
+                   + attendance.Values.Count(r => r.Status == "غائب");
+        int dayVerses = attendance.Values.Where(r => r.Status == "حاضر").Sum(AppDatabase.ComputeRecordVerses);
+
+        _tvDailySummary.Text = $"✅ حاضر: {present}  |  🟡 غائب بعذر: {excused}  |  ❌ غائب: {absent}" +
+                               (dayVerses > 0 ? $"  |  📖 {dayVerses} آية" : "");
+
+        string enabled = Settings.Secure.GetString(ContentResolver, "enabled_notification_listeners") ?? "";
+        bool permOk = enabled.Contains(PackageName ?? "halaqaattendance");
+        string lastAuto = _prefs.GetString("LastAutoCapture", "") ?? "";
+        string lastSeen = _prefs.GetString("LastListenerSeen", "") ?? "";
+
+        if (!permOk)
+            _tvLiveStatus.Text = "⚠️ صلاحية قراءة الإشعارات غير مفعّلة — فعّلها من الإعدادات";
+        else if (!string.IsNullOrEmpty(lastAuto))
+            _tvLiveStatus.Text = $"📡 الرصد التلقائي نشط | آخر التقاط: {lastAuto}";
+        else if (!string.IsNullOrEmpty(lastSeen))
+            _tvLiveStatus.Text = $"📡 الرصد التلقائي نشط | آخر إشعار واتساب: {lastSeen}";
+        else
+            _tvLiveStatus.Text = "📡 الرصد التلقائي جاهز بانتظار الإشعارات";
+
+        _dailyCardsContainer.RemoveAllViews();
+
+        var allRows = new List<DailyDisplayRow>();
+        var seenKeys = new HashSet<string>();
+
+        foreach (var rec in attendance.Values)
+        {
+            seenKeys.Add(rec.StudentKey);
+            allRows.Add(new DailyDisplayRow
+            {
+                Key = rec.StudentKey,
+                Phone = rec.StudentPhone,
+                Name = rec.StudentName,
+                Status = rec.Status,
+                Time = rec.RecordTime,
+                Verses = AppDatabase.ComputeRecordVerses(rec),
+                Record = rec
+            });
+        }
+
+        foreach (var st in students.Where(s => !seenKeys.Contains(s.StudentKey)))
+        {
+            allRows.Add(new DailyDisplayRow
+            {
+                Key = st.StudentKey,
+                Phone = st.Phone,
+                Name = st.Name,
+                Status = "غائب",
+                Time = "",
+                Verses = 0,
+                Record = null
+            });
+        }
+
+        if (_statusFilter != "الكل")
+            allRows = allRows.Where(r => r.Status == _statusFilter).ToList();
+
+        allRows = _sortMode switch
+        {
+            1 => allRows.OrderByDescending(r => r.Time).ThenBy(r => r.Name).ToList(),
+            2 => allRows.OrderByDescending(r => r.Verses).ThenBy(r => r.Name).ToList(),
+            3 => allRows.OrderBy(r => r.Name).ToList(),
+            _ => allRows.OrderBy(r => r.Status == "حاضر" ? 0 : r.Status == "مستأذن" ? 1 : 2).ThenBy(r => r.Name).ToList()
+        };
+
+        if (allRows.Count == 0)
+        {
+            var empty = MakeCard();
+            var tvE = new TextView(this)
+            {
+                Text = _statusFilter == "الكل" ? "لا يوجد طلاب أو سجلات حالياً." : $"لا يوجد طلاب بحالة ({DisplayStatusLabel(_statusFilter)}) في هذا اليوم.",
+                TextSize = 14
+            };
+            tvE.SetTextColor(Color.ParseColor(ColTextSub));
+            empty.AddView(tvE);
+            _dailyCardsContainer.AddView(empty);
+            return;
+        }
+
+        foreach (var row in allRows)
+        {
+            int streak = absenceStreaks.TryGetValue(row.Key, out var stVal) ? stVal : 0;
+            _dailyCardsContainer.AddView(BuildStudentAttendanceCard(row.Key, row.Phone, row.Name, row.Record, fields, streak));
+        }
+    }
+
+    private View BuildStudentAttendanceCard(string key, string phone, string name, AttendanceRecord? rec, List<string> allFields, int absenceStreak)
+    {
+        var card = MakeCard();
+        string status = rec?.Status ?? "غائب";
+        string statusLabel = DisplayStatusLabel(status);
+        string badgeColor = status == "حاضر" ? (IsDark ? "#81C784" : "#2E7D32")
+                          : status == "مستأذن" ? (IsDark ? "#FFD54F" : "#F57F17")
+                          : (IsDark ? "#EF9A9A" : "#C62828");
+        string icon = status == "حاضر" ? "✅" : status == "مستأذن" ? "🟡" : "❌";
+
+        int verses = rec != null ? AppDatabase.ComputeRecordVerses(rec) : 0;
+        string verseTag = verses > 0 ? $"  📖 {verses} آية" : "";
+
+        var tvHeader = new TextView(this)
+        {
+            Text = $"{icon} {name}   [{statusLabel}]" + (rec != null && status != "غائب" ? $"  ⏰ {rec.RecordTime}" : "") + verseTag,
+            TextSize = 15
+        };
+        tvHeader.SetTextColor(Color.ParseColor(badgeColor));
+        tvHeader.SetTypeface(null, TypefaceStyle.Bold);
+        card.AddView(tvHeader);
+
+        if (status == "غائب" && absenceStreak >= 2)
+        {
+            var tvWarn = new TextView(this)
+            {
+                Text = $"⚠️ تنبيه: غياب متتالي ({absenceStreak} أيام بدون عذر)",
+                TextSize = 12
+            };
+            tvWarn.SetTextColor(Color.ParseColor(IsDark ? "#FFAB91" : "#BF360C"));
+            tvWarn.SetTypeface(null, TypefaceStyle.Bold);
+            tvWarn.SetPadding(0, Dp(3), 0, 0);
+            card.AddView(tvWarn);
+        }
+
+        if (rec != null && rec.Fields.TryGetValue(AppDatabase.WarningFieldKey, out var recWarning) && !string.IsNullOrWhiteSpace(recWarning))
+        {
+            var warnBox = new LinearLayout(this) { Orientation = Orientation.Vertical };
+            warnBox.SetPadding(Dp(10), Dp(8), Dp(10), Dp(8));
+            var wBg = new GradientDrawable();
+            wBg.SetCornerRadius(Dp(8));
+            wBg.SetColor(Color.ParseColor(IsDark ? "#3A2218" : "#FFF3E0"));
+            wBg.SetStroke(1, Color.ParseColor(IsDark ? "#FF8A65" : "#EF6C00"));
+            warnBox.Background = wBg;
+            warnBox.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { TopMargin = Dp(6) };
+
+            var tvRecWarn = new TextView(this) { Text = $"⚠️ {recWarning}", TextSize = 12 };
+            tvRecWarn.SetTextColor(Color.ParseColor(IsDark ? "#FFCCBC" : "#BF360C"));
+            tvRecWarn.SetTypeface(null, TypefaceStyle.Bold);
+            warnBox.AddView(tvRecWarn);
+
+            var btnSendWarn = MakeSmallBtn("📤 إرسال تنبيه بالخطأ للطالب", "#D84315", "#FFFFFF");
+            btnSendWarn.Click += (s, e) => SendRecitationWarningToStudent(name, phone, recWarning);
+            warnBox.AddView(btnSendWarn);
+
+            card.AddView(warnBox);
+        }
+
+        if (rec != null)
+        {
+            var sb = new StringBuilder();
+            foreach (var f in allFields)
+            {
+                if (f == "الاسم" || f == "التاريخ" || f == "اليوم") continue;
+                if (status == "حاضر" && f == "السبب") continue;
+                if ((status == "مستأذن" || status == "غائب") && f != "السبب") continue;
+
+                string val = rec.Fields.TryGetValue(f, out var v) ? v : "";
+                if (string.IsNullOrWhiteSpace(val) || val == "لم يُحدد") continue;
+                sb.AppendLine($"• {f}: {val}");
+            }
+
+            if (sb.Length > 0)
+            {
+                var tvDetails = new TextView(this) { Text = sb.ToString().TrimEnd(), TextSize = 13 };
+                tvDetails.SetPadding(0, Dp(6), 0, 0);
+                tvDetails.SetTextColor(Color.ParseColor(ColTextSub));
+                card.AddView(tvDetails);
+            }
+        }
+
+        if (IsEditMode)
+        {
+            var btnEdit = MakeSmallBtn("✏️ تعديل الحالة والأقسام", IsDark ? "#2A2E3D" : "#ECEFF1", ColText);
+            btnEdit.Click += (s, e) => ShowManualEditStudentDayDialog(key, phone, name, _selectedDate, rec, allFields, RefreshDailySheet);
+            card.AddView(btnEdit);
+        }
+
+        return card;
+    }
+
+    private void ShowManualEditStudentDayDialog(
+        string key, string phone, string name, string targetDate,
+        AttendanceRecord? rec, List<string> fields, Action onSaved)
+    {
+        var scroll = new ScrollView(this);
+        var box = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        box.SetPadding(Dp(18), Dp(10), Dp(18), Dp(10));
+
+        var tvDateInfo = new TextView(this)
+        {
+            Text = $"📅 التاريخ: {targetDate} ({ArabicHelper.ToHijriFromIso(targetDate)})",
+            TextSize = 12
+        };
+        tvDateInfo.SetTextColor(Color.ParseColor(ColTextSub));
+        tvDateInfo.SetPadding(0, 0, 0, Dp(8));
+        box.AddView(tvDateInfo);
+
+        var inputs = new Dictionary<string, EditText>();
+        foreach (var f in fields)
+        {
+            if (f == "الاسم" || f == "التاريخ" || f == "اليوم") continue;
+            var lbl = new TextView(this) { Text = f, TextSize = 13 };
+            lbl.SetTextColor(Color.ParseColor(ColAccentTitle));
+            var edt = MakeEditText(f, (rec != null && rec.Fields.TryGetValue(f, out var val) && val != "لم يُحدد") ? val : "");
+            box.AddView(lbl);
+            box.AddView(edt);
+            inputs[f] = edt;
+        }
+        scroll.AddView(box);
+
+        Dictionary<string, string> Collect(string status)
+        {
+            var dict = new Dictionary<string, string>();
+            foreach (var kv in inputs)
+            {
+                if (kv.Key == "السبب" && status == "حاضر") { dict[kv.Key] = ""; continue; }
+                dict[kv.Key] = string.IsNullOrWhiteSpace(kv.Value.Text) ? "" : kv.Value.Text.Trim();
+            }
+            return dict;
+        }
+
+        NewDialog()
+            .SetTitle($"تعديل سجل: {name}")
+            .SetView(scroll)
+            .SetPositiveButton("حفظ (حاضر)", (s, e) => { _db.ManualUpdateAttendance(key, phone, name, targetDate, "حاضر", Collect("حاضر")); onSaved(); })
+            .SetNeutralButton("حفظ (غائب بعذر)", (s, e) => { _db.ManualUpdateAttendance(key, phone, name, targetDate, "مستأذن", Collect("مستأذن")); onSaved(); })
+            .SetNegativeButton("تسجيل (غائب)", (s, e) => { _db.ManualUpdateAttendance(key, phone, name, targetDate, "غائب", Collect("غائب")); onSaved(); })
+            .Show();
+    }
+
+    // ============================================================
+    // التبويب 2: الطلاب + السجل الشامل والتعديل المباشر + التقرير الفردي + الدمج
+    // ============================================================
+    private ScrollView BuildStudentsTab()
+    {
+        var scroll = new ScrollView(this);
+        var container = MakePageLayout();
+
+        var addCard = MakeCard();
+        addCard.AddView(MakeCardTitle("➕ إضافة أو استيراد الطلاب"));
+
+        var edtName = MakeEditText("اسم الطالب");
+        var edtPhone = MakeEditText("رقم الهاتف", "", InputTypes.ClassPhone);
+        var btnAdd = MakeActionBtn("حفظ الطالب", "#1B5E20");
+        btnAdd.Click += (s, e) =>
+        {
+            if (_db.AddStudent(edtPhone.Text ?? "", edtName.Text ?? ""))
+            {
+                edtName.Text = "";
+                edtPhone.Text = "";
+                RefreshStudentsList();
+                ShowToast("تم حفظ الطالب بنجاح");
+            }
+            else ShowToast("يرجى إدخال اسم طالب صحيح");
+        };
+
+        var btnImportContacts = MakeActionBtn("📱 استيراد من جهات الاتصال", "#0277BD");
+        btnImportContacts.Click += (s, e) =>
+        {
+            if (ContactsHelper.HasPermission(this)) OpenContactsImportDialog();
+            else RequestPermissions(new[] { Android.Manifest.Permission.ReadContacts }, ReqContactsImportCode);
+        };
+
+        var btnAutoLink = MakeActionBtn("🔗 ربط الطلاب الحاليين بجهات الاتصال", "#00838F");
+        btnAutoLink.Click += (s, e) =>
+        {
+            if (ContactsHelper.HasPermission(this)) RunAutoLinkContacts();
+            else RequestPermissions(new[] { Android.Manifest.Permission.ReadContacts }, ReqContactsAutoLinkCode);
+        };
+
+        var btnImportExcel = MakeActionBtn("📥 استيراد من ملف (.xlsx / .csv / .txt)", "#2E7D32");
+        btnImportExcel.Click += (s, e) => LaunchFileImportPicker();
+
+        var btnMerge = MakeActionBtn("🔀 دمج اسمين مكررين لطالب واحد", "#5E35B1");
+        btnMerge.Click += (s, e) => ShowMergeStudentsDialog();
+
+        addCard.AddView(edtName);
+        addCard.AddView(edtPhone);
+        addCard.AddView(btnAdd);
+        addCard.AddView(btnImportContacts);
+        addCard.AddView(btnAutoLink);
+        addCard.AddView(btnImportExcel);
+        addCard.AddView(btnMerge);
+        container.AddView(addCard);
+
+        var listCard = MakeCard();
+        listCard.AddView(MakeCardTitle("👥 قائمة الطلاب (اضغط على الطالب لعرض سجله الشامل)"));
+        _edtStudentSearch = MakeEditText("بحث بالاسم أو الاسم البديل أو الرقم...");
+        _edtStudentSearch.TextChanged += (s, e) => RefreshStudentsList();
+        listCard.AddView(_edtStudentSearch);
+
+        _studentsListContainer = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        listCard.AddView(_studentsListContainer);
+
+        container.AddView(listCard);
+        scroll.AddView(container);
+        return scroll;
+    }
+
+    private void RunAutoLinkContacts()
+    {
+        int linked = _db.AutoLinkStudentsWithContacts(this);
+        RefreshStudentsList();
+        ShowToast(linked > 0 ? $"✅ تم ربط {linked} طالب بأرقامهم" : "لم يُعثر على طلاب جدد للربط", ToastLength.Long);
+    }
+
+    private void RefreshStudentsList()
+    {
+        _studentsListContainer.RemoveAllViews();
+        var students = _db.GetAllStudents();
+        string queryNorm = AppDatabase.NormalizePersonName(_edtStudentSearch?.Text);
+        string rawQuery = (_edtStudentSearch?.Text ?? "").Trim();
+
+        var filtered = string.IsNullOrEmpty(queryNorm) && string.IsNullOrEmpty(rawQuery)
+            ? students
+            : students.Where(s =>
+                s.GetAllKnownNames().Any(kn => AppDatabase.NormalizePersonName(kn).Contains(queryNorm)) ||
+                (!string.IsNullOrEmpty(rawQuery) && s.Phone.Contains(rawQuery))).ToList();
+
+        var tvCount = new TextView(this) { Text = $"إجمالي الطلاب: {filtered.Count}", TextSize = 13 };
+        tvCount.SetTextColor(Color.ParseColor(ColTextSub));
+        tvCount.SetPadding(0, Dp(6), 0, Dp(8));
+        _studentsListContainer.AddView(tvCount);
+
+        foreach (var st in filtered)
+        {
+            var row = new LinearLayout(this) { Orientation = Orientation.Vertical };
+            row.SetPadding(Dp(12), Dp(10), Dp(12), Dp(10));
+            var bg = new GradientDrawable();
+            bg.SetCornerRadius(Dp(8));
+            bg.SetColor(Color.ParseColor(ColStudentItemBg));
+            bg.SetStroke(1, Color.ParseColor(ColStudentItemBorder));
+            row.Background = bg;
+            row.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { BottomMargin = Dp(8) };
+
+            string lastProg = QuranParser.FormatLastProgress(st.LastSurahIndex, st.LastVerse);
+            string progressTxt = !string.IsNullOrEmpty(lastProg) ? $" | آخر تسميع: {lastProg}" : "";
+            string phoneTxt = string.IsNullOrEmpty(st.Phone) ? "غير مرتبط برقم" : st.Phone;
+            string aliasTag = !string.IsNullOrWhiteSpace(st.Aliases) ? "  🏷️" : "";
+
+            var tv = new TextView(this) { Text = $"👤 {st.Name}{aliasTag}\n📞 {phoneTxt}{progressTxt}", TextSize = 14 };
+            tv.SetTextColor(Color.ParseColor(ColText));
+            row.AddView(tv);
+            row.Click += (s, e) => ShowStudentComprehensiveDialog(st);
+
+            if (IsEditMode)
+            {
+                var btnEdit = MakeSmallBtn("✏️ تعديل / حذف", IsDark ? "#3E321A" : "#FFECB3", IsDark ? "#FFE082" : "#4E342E");
+                btnEdit.Click += (s, e) => ShowEditStudentDialog(st);
+                row.AddView(btnEdit);
+            }
+
+            _studentsListContainer.AddView(row);
+        }
+    }
+
+    // ============================================================
+    // شاشة السجل الشامل للطالب (عرض كل الأيام + الغياب المتتالي + التصفية + التعديل المباشر)
+    // ============================================================
+    private void ShowStudentComprehensiveDialog(StudentRecord st)
+    {
+        string localFilter = "الكل"; // الكل | حاضر | مستأذن | غائب
+        int daysLimit = 60;
+
+        var root = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        root.SetPadding(Dp(12), Dp(8), Dp(12), Dp(8));
+
+        var tvSummaryBox = new TextView(this) { TextSize = 13 };
+        tvSummaryBox.SetTextColor(Color.ParseColor(ColText));
+        tvSummaryBox.SetPadding(Dp(10), Dp(8), Dp(10), Dp(8));
+        var sumBg = new GradientDrawable();
+        sumBg.SetCornerRadius(Dp(8));
+        sumBg.SetColor(Color.ParseColor(ColStudentItemBg));
+        sumBg.SetStroke(1, Color.ParseColor(ColStudentItemBorder));
+        tvSummaryBox.Background = sumBg;
+        root.AddView(tvSummaryBox);
+
+        var btnReport = MakeActionBtn("📤 تقرير فردي مفصّل (من تاريخ إلى تاريخ)", "#00695C");
+        btnReport.Click += (s, e) => OpenDetailedStudentRangeReportDialog(st);
+        root.AddView(btnReport);
+
+        var filterRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        filterRow.SetPadding(0, Dp(8), 0, Dp(6));
+        string[] fKeys = { "الكل", "حاضر", "مستأذن", "غائب" };
+        string[] fLabels = { "الكل", "✅ حاضر", "🟡 بعذر", "❌ غائب" };
+        var fBtns = new Button[4];
+
+        var timelineScroll = new ScrollView(this)
+        {
+            LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(360))
+        };
+        var timelineHost = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        timelineScroll.AddView(timelineHost);
+
+        void RenderProfile()
+        {
+            var freshSt = _db.GetAllStudents().FirstOrDefault(x => x.Id == st.Id) ?? st;
+            var offDays = AppDatabase.GetOffDays(_prefs);
+            var allFields = _db.GetDynamicFields();
+            var activeDates = _db.GetAllActiveDatesDescending(offDays, _prefs, daysLimit);
+            var studentRecords = _db.GetStudentAttendanceInRange(freshSt, "1900-01-01", "2999-12-31");
+            var recByDate = studentRecords
+                .GroupBy(r => r.RecordDate)
+                .ToDictionary(g => g.Key, g => g.First());
+
+            var combinedDates = new List<string>(activeDates);
+            var seenDates = new HashSet<string>(activeDates);
+            foreach (var r in studentRecords)
+            {
+                if (!string.IsNullOrWhiteSpace(r.RecordDate) &&
+                    !AppDatabase.IsOffDay(r.RecordDate, offDays, _prefs) &&
+                    seenDates.Add(r.RecordDate))
+                {
+                    combinedDates.Add(r.RecordDate);
+                }
+            }
+            combinedDates.Sort((a, b) => string.CompareOrdinal(b, a));
+
+            int presentCnt = 0, excusedCnt = 0, absentCnt = 0;
+            foreach (var d in combinedDates)
+            {
+                if (recByDate.TryGetValue(d, out var r))
+                {
+                    if (r.Status == "حاضر") presentCnt++;
+                    else if (r.Status == "مستأذن") excusedCnt++;
+                    else absentCnt++;
+                }
+                else
+                {
+                    absentCnt++;
+                }
+            }
+
+            int uniqueVerses = AppDatabase.ComputeUniqueVersesForRecords(studentRecords);
+            int streak = _db.ComputeConsecutiveAbsenceForStudent(freshSt, DateTime.Now.ToString("yyyy-MM-dd"), offDays, _prefs);
+            string lastSurah = QuranParser.FormatLastProgress(freshSt.LastSurahIndex, freshSt.LastVerse);
+            if (string.IsNullOrEmpty(lastSurah)) lastSurah = "-";
+
+            var sbSum = new StringBuilder();
+            sbSum.AppendLine($"📞 الهاتف: {(string.IsNullOrEmpty(freshSt.Phone) ? "غير مسجل" : freshSt.Phone)}");
+            if (!string.IsNullOrWhiteSpace(freshSt.Aliases))
+                sbSum.AppendLine($"🏷️ أسماء بديلة: {freshSt.Aliases.Replace("|", " ، ")}");
+            sbSum.AppendLine($"✅ حاضر: {presentCnt}  |  🟡 غائب بعذر: {excusedCnt}  |  ❌ غائب: {absentCnt}");
+            sbSum.AppendLine($"📖 الآيات الفريدة: {uniqueVerses} آية  |  📌 آخر تسميع: {lastSurah}");
+            if (streak >= 2)
+                sbSum.AppendLine($"🚨 تنبيه: غياب متتالي حالياً ({streak} أيام بدون عذر)");
+            if (!IsEditMode)
+                sbSum.AppendLine("💡 لتعديل أي يوم مباشرةً، فعّل «وضع التعديل» من الإعدادات.");
+            tvSummaryBox.Text = sbSum.ToString().TrimEnd();
+
+            for (int i = 0; i < 4; i++)
+            {
+                bool active = localFilter == fKeys[i];
+                var bg = new GradientDrawable();
+                bg.SetCornerRadius(Dp(8));
+                bg.SetColor(active ? Color.ParseColor("#1B5E20") : Color.ParseColor(IsDark ? "#232736" : "#ECEFF1"));
+                fBtns[i].Background = bg;
+                fBtns[i].SetTextColor(active ? Color.White : Color.ParseColor(ColText));
+            }
+
+            timelineHost.RemoveAllViews();
+
+            var displayDates = combinedDates.Take(daysLimit).ToList();
+            int shownCount = 0;
+
+            foreach (var d in displayDates)
+            {
+                recByDate.TryGetValue(d, out var rec);
+                string stVal = rec?.Status ?? "غائب";
+                if (localFilter != "الكل" && stVal != localFilter) continue;
+
+                shownCount++;
+                string dayName = DateTime.TryParseExact(d, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt)
+                    ? ArabicHelper.GetArabicDayName(dt) : "";
+                string icon = stVal == "حاضر" ? "✅" : stVal == "مستأذن" ? "🟡" : "❌";
+                string colorHex = stVal == "حاضر" ? (IsDark ? "#81C784" : "#2E7D32")
+                                : stVal == "مستأذن" ? (IsDark ? "#FFD54F" : "#F57F17")
+                                : (IsDark ? "#EF9A9A" : "#C62828");
+
+                var dayCard = new LinearLayout(this) { Orientation = Orientation.Vertical };
+                dayCard.SetPadding(Dp(10), Dp(8), Dp(10), Dp(8));
+                var cBg = new GradientDrawable();
+                cBg.SetCornerRadius(Dp(8));
+                cBg.SetColor(Color.ParseColor(ColCard));
+                cBg.SetStroke(1, Color.ParseColor(ColCardBorder));
+                dayCard.Background = cBg;
+                dayCard.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { BottomMargin = Dp(8) };
+
+                var tvDayHead = new TextView(this)
+                {
+                    Text = $"{icon} {d} ({dayName}) — [{DisplayStatusLabel(stVal)}]",
+                    TextSize = 13
+                };
+                tvDayHead.SetTextColor(Color.ParseColor(colorHex));
+                tvDayHead.SetTypeface(null, TypefaceStyle.Bold);
+                dayCard.AddView(tvDayHead);
+
+                if (rec != null)
+                {
+                    var detSb = new StringBuilder();
+                    foreach (var f in allFields)
+                    {
+                        if (f == "الاسم" || f == "التاريخ" || f == "اليوم") continue;
+                        if (stVal == "حاضر" && f == "السبب") continue;
+                        if ((stVal == "مستأذن" || stVal == "غائب") && f != "السبب") continue;
+                        if (rec.Fields.TryGetValue(f, out var v) && !string.IsNullOrWhiteSpace(v) && v != "لم يُحدد")
+                            detSb.AppendLine($"• {f}: {v}");
+                    }
+                    if (detSb.Length > 0)
+                    {
+                        var tvDet = new TextView(this) { Text = detSb.ToString().TrimEnd(), TextSize = 12 };
+                        tvDet.SetTextColor(Color.ParseColor(ColTextSub));
+                        tvDet.SetPadding(0, Dp(4), 0, 0);
+                        dayCard.AddView(tvDet);
+                    }
+                }
+
+                if (IsEditMode)
+                {
+                    string capturedDate = d;
+                    AttendanceRecord? capturedRec = rec;
+                    var btnEditDay = MakeSmallBtn("✏️ تعديل هذا اليوم", IsDark ? "#2A2E3D" : "#ECEFF1", ColText);
+                    btnEditDay.Click += (s, e) =>
+                    {
+                        ShowManualEditStudentDayDialog(
+                            freshSt.StudentKey, freshSt.Phone, freshSt.Name, capturedDate,
+                            capturedRec, allFields,
+                            () => { RenderProfile(); RefreshStudentsList(); RefreshDailySheet(); });
+                    };
+                    dayCard.AddView(btnEditDay);
+                }
+
+                timelineHost.AddView(dayCard);
+            }
+
+            if (shownCount == 0)
+            {
+                var tvEmpty = new TextView(this)
+                {
+                    Text = "لا توجد أيام مطابقة لهذا الفلتر.",
+                    TextSize = 13
+                };
+                tvEmpty.SetTextColor(Color.ParseColor(ColTextSub));
+                tvEmpty.SetPadding(Dp(6), Dp(12), Dp(6), Dp(12));
+                timelineHost.AddView(tvEmpty);
+            }
+
+            if (combinedDates.Count > daysLimit)
+            {
+                var btnMore = MakeSmallBtn($"عرض المزيد (الإجمالي {combinedDates.Count} يوم)", IsDark ? "#1E293B" : "#E3F2FD", IsDark ? "#90CAF9" : "#0D47A1");
+                btnMore.Click += (s, e) => { daysLimit += 120; RenderProfile(); };
+                timelineHost.AddView(btnMore);
+            }
+        }
+
+        for (int i = 0; i < 4; i++)
+        {
+            string capturedKey = fKeys[i];
+            var fb = MakeSmallBtn(fLabels[i], IsDark ? "#232736" : "#ECEFF1", ColText);
+            fb.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f)
+            {
+                LeftMargin = i > 0 ? Dp(3) : 0,
+                RightMargin = i < 3 ? Dp(3) : 0
+            };
+            fb.Click += (s, e) => { localFilter = capturedKey; RenderProfile(); };
+            fBtns[i] = fb;
+            filterRow.AddView(fb);
+        }
+
+        root.AddView(filterRow);
+        root.AddView(timelineScroll);
+
+        RenderProfile();
+
+        NewDialog()
+            .SetTitle($"👤 السجل الشامل: {st.Name}")
+            .SetView(root)
+            .SetNegativeButton("إغلاق", (s, e) => { })
+            .Show();
+    }
+
+    private void OpenDetailedStudentRangeReportDialog(StudentRecord st)
+    {
+        string pStart = _rangeStart;
+        string pEnd = _rangeEnd;
+
+        var box = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        box.SetPadding(Dp(16), Dp(10), Dp(16), Dp(10));
+
+        var tvSub = new TextView(this)
+        {
+            Text = $"الطالب: {st.Name}" + (string.IsNullOrWhiteSpace(st.Phone) ? " (بدون رقم هاتف محفوظ)" : $" ({st.Phone})"),
+            TextSize = 13
+        };
+        tvSub.SetTextColor(Color.ParseColor(ColTextSub));
+        box.AddView(tvSub);
+
+        var btnFrom = MakeSmallBtn($"من تاريخ: {pStart} ({ArabicHelper.ToHijriFromIso(pStart)})", ColTabActiveBg, ColTabActiveTxt);
+        var btnTo = MakeSmallBtn($"إلى تاريخ: {pEnd} ({ArabicHelper.ToHijriFromIso(pEnd)})", ColTabActiveBg, ColTabActiveTxt);
+
+        btnFrom.Click += (s, e) => ShowDatePicker(pStart, d =>
+        {
+            pStart = d;
+            btnFrom.Text = $"من تاريخ: {pStart} ({ArabicHelper.ToHijriFromIso(pStart)})";
+        });
+
+        btnTo.Click += (s, e) => ShowDatePicker(pEnd, d =>
+        {
+            pEnd = d;
+            btnTo.Text = $"إلى تاريخ: {pEnd} ({ArabicHelper.ToHijriFromIso(pEnd)})";
+        });
+
+        var btnSendText = MakeActionBtn("💬 إرسال التقرير المفصّل نصياً (واتساب)", "#1B5E20");
+        var btnExportPdf = MakeActionBtn("📄 تصدير التقرير المفصّل ملف PDF", "#00695C");
+
+        box.AddView(btnFrom);
+        box.AddView(btnTo);
+        box.AddView(btnSendText);
+        box.AddView(btnExportPdf);
+
+        var dialog = NewDialog()
+            .SetTitle($"تقرير فردي مفصّل: {st.Name}")
+            .SetView(box)
+            .SetNegativeButton("إغلاق", (s, e) => { })
+            .Create();
+
+        btnSendText.Click += (s, e) =>
+        {
+            string s1 = pStart, s2 = pEnd;
+            if (string.CompareOrdinal(s1, s2) > 0) (s1, s2) = (s2, s1);
+
+            string textReport = IndividualStudentReportBuilder.BuildTextReport(_db, _prefs, st, s1, s2);
+            dialog.Dismiss();
+            OpenWhatsAppChatWithPhone(st.Phone, textReport, $"إرسال تقرير {st.Name}");
+        };
+
+        btnExportPdf.Click += (s, e) =>
+        {
+            string s1 = pStart, s2 = pEnd;
+            if (string.CompareOrdinal(s1, s2) > 0) (s1, s2) = (s2, s1);
+
+            var (uri, path) = IndividualStudentReportBuilder.ExportPdfReport(this, _db, _prefs, st, s1, s2);
+            ShowToast($"✅ تم حفظ التقرير الفردي PDF:\n{path}", ToastLength.Long);
+            FileExportHelper.ShareFile(this, uri, "application/pdf", $"مشاركة تقرير {st.Name}");
+            dialog.Dismiss();
+        };
+
+        dialog.Show();
+    }
+
+    private void ShowMergeStudentsDialog()
+    {
+        var students = _db.GetAllStudents();
+        if (students.Count < 2)
+        {
+            ShowToast("يجب وجود طالبين على الأقل للدمج");
+            return;
+        }
+
+        string[] names = students.Select(s => $"{s.Name}" + (string.IsNullOrEmpty(s.Phone) ? "" : $" ({s.Phone})")).ToArray();
+        NewDialog()
+            .SetTitle("الخطوة 1: اختر الاسم المكرر (الذي سيُحذف بعد نقل سجلاته)")
+            .SetItems(names, (s, args) =>
+            {
+                var source = students[args.Which];
+                var remaining = students.Where(x => x.Id != source.Id).ToList();
+                string[] targetNames = remaining.Select(x => $"{x.Name}" + (string.IsNullOrEmpty(x.Phone) ? "" : $" ({x.Phone})")).ToArray();
+
+                NewDialog()
+                    .SetTitle($"الخطوة 2: اختر الملف الأصلي لدمج ({source.Name}) داخله")
+                    .SetItems(targetNames, (s2, args2) =>
+                    {
+                        var target = remaining[args2.Which];
+                        ConfirmCriticalAction(
+                            "تأكيد الدمج",
+                            $"سيتم نقل كل سجلات ({source.Name}) إلى ({target.Name}) وحفظ الاسم المكرر كاسم بديل تلقائياً وحذف الملف المكرر. هل أنت متأكد؟",
+                            "نعم، ادمج",
+                            () =>
+                            {
+                                _db.MergeStudents(source, target);
+                                RefreshStudentsList();
+                                ShowToast("تم الدمج وحفظ الاسم البديل بنجاح", ToastLength.Long);
+                            });
+                    })
+                    .SetNegativeButton("إلغاء", (s2, e2) => { })
+                    .Show();
+            })
+            .SetNegativeButton("إلغاء", (s, e) => { })
+            .Show();
+    }
+
+    private void ShowEditStudentDialog(StudentRecord st)
+    {
+        var box = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        box.SetPadding(Dp(18), Dp(10), Dp(18), Dp(10));
+        var edtName = MakeEditText("اسم الطالب", st.Name);
+        var edtPhone = MakeEditText("رقم الهاتف", st.Phone, InputTypes.ClassPhone);
+        var edtAlias = MakeEditText("إضافة اسم بديل (اختياري)");
+        box.AddView(edtName);
+        box.AddView(edtPhone);
+        box.AddView(edtAlias);
+
+        if (!string.IsNullOrWhiteSpace(st.Aliases))
+        {
+            var tvAliases = new TextView(this)
+            {
+                Text = $"الأسماء البديلة الحالية: {st.Aliases.Replace("|", " ، ")}",
+                TextSize = 12
+            };
+            tvAliases.SetTextColor(Color.ParseColor(ColTextSub));
+            tvAliases.SetPadding(0, Dp(6), 0, 0);
+            box.AddView(tvAliases);
+        }
+
+        NewDialog()
+            .SetTitle($"تعديل: {st.Name}")
+            .SetView(box)
+            .SetPositiveButton("حفظ", (s, e) =>
+            {
+                _db.UpdateStudent(st.Id, st.Phone, st.Name, edtPhone.Text ?? st.Phone, edtName.Text ?? st.Name);
+                if (!string.IsNullOrWhiteSpace(edtAlias.Text))
+                    _db.AddStudentAlias(st.Id, edtAlias.Text);
+                RefreshStudentsList();
+            })
+            .SetNeutralButton("حذف الطالب", (s, e) =>
+            {
+                ConfirmCriticalAction(
+                    "تأكيد حذف الطالب",
+                    $"هل أنت متأكد من حذف الطالب ({st.Name})؟\nسيتم حذف جميع سجلات حضوره وإنجازه المرتبطة به نهائياً.",
+                    "نعم، احذف الطالب",
+                    () =>
+                    {
+                        _db.DeleteStudent(st.Id, st.Phone, st.Name);
+                        RefreshStudentsList();
+                        ShowToast($"تم حذف الطالب ({st.Name})");
+                    });
+            })
+            .SetNegativeButton("إلغاء", (s, e) => { })
+            .Show();
+    }
+
+    private void OpenContactsImportDialog()
+    {
+        var contacts = ContactsHelper.LoadAllContacts(this);
+        if (contacts.Count == 0)
+        {
+            ShowToast("لم يتم العثور على جهات اتصال");
+            return;
+        }
+
+        var selected = new HashSet<string>();
+        var root = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        root.SetPadding(Dp(14), Dp(10), Dp(14), Dp(10));
+
+        var edtSearch = MakeEditText("بحث في جهات الاتصال...");
+        var listScroll = new ScrollView(this) { LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(340)) };
+        var checkBoxHost = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        listScroll.AddView(checkBoxHost);
+
+        void RenderList(string filter)
+        {
+            checkBoxHost.RemoveAllViews();
+            string normF = ArabicHelper.Normalize(filter);
+            var shown = string.IsNullOrEmpty(normF)
+                ? contacts.Take(150).ToList()
+                : contacts.Where(c => ArabicHelper.Normalize(c.Name).Contains(normF) || c.Phone.Contains(normF)).Take(150).ToList();
+
+            foreach (var c in shown)
+            {
+                var cb = new CheckBox(this) { Text = $"{c.Name} ({c.Phone})", Checked = selected.Contains(c.Phone) };
+                cb.SetTextColor(Color.ParseColor(ColText));
+                cb.CheckedChange += (s, e) => { if (e.IsChecked) selected.Add(c.Phone); else selected.Remove(c.Phone); };
+                checkBoxHost.AddView(cb);
+            }
+        }
+
+        edtSearch.TextChanged += (s, e) => RenderList(edtSearch.Text ?? "");
+        RenderList("");
+
+        root.AddView(edtSearch);
+        root.AddView(listScroll);
+
+        NewDialog()
+            .SetTitle("استيراد من جهات الاتصال")
+            .SetView(root)
+            .SetPositiveButton("استيراد المحددين", (s, e) =>
+            {
+                int count = 0;
+                foreach (var c in contacts.Where(x => selected.Contains(x.Phone)))
+                    if (_db.AddStudent(c.Phone, c.Name)) count++;
+                RefreshStudentsList();
+                ShowToast($"تم استيراد {count} طالب بنجاح", ToastLength.Long);
+            })
+            .SetNegativeButton("إلغاء", (s, e) => { })
+            .Show();
+    }
+
+    // ============================================================
+    // التبويب 3: التقارير + كشف الغياب المتتالي + الإجازات + مختبر البطاقات
+    // ============================================================
+    private ScrollView BuildReportsTab()
+    {
+        var scroll = new ScrollView(this);
+        var container = MakePageLayout();
+
+        var formatsCard = MakeCard();
+        formatsCard.AddView(MakeCardTitle("🎛️ صيغ التصدير"));
+
+        var swWa = MakeSwitch("رسالة نصية للواتساب", _prefs.GetBoolean("EnableText", true));
+        swWa.CheckedChange += (s, e) => _prefs.Edit()?.PutBoolean("EnableText", e.IsChecked)?.Apply();
+
+        var swExcel = MakeSwitch("ملف إكسل مع الأرقام (.xlsx)", _prefs.GetBoolean("EnableExcel", true));
+        swExcel.CheckedChange += (s, e) => _prefs.Edit()?.PutBoolean("EnableExcel", e.IsChecked)?.Apply();
+
+        var swPdf = MakeSwitch("ملف PDF للطباعة (.pdf)", _prefs.GetBoolean("EnablePdf", true));
+        swPdf.CheckedChange += (s, e) => _prefs.Edit()?.PutBoolean("EnablePdf", e.IsChecked)?.Apply();
+
+        formatsCard.AddView(swWa);
+        formatsCard.AddView(swExcel);
+        formatsCard.AddView(swPdf);
+        container.AddView(formatsCard);
+
+        var dailyCard = MakeCard();
+        dailyCard.AddView(MakeCardTitle("📄 الكشف اليومي والمتابعة"));
+        var btnExpDaily = MakeActionBtn("📤 تصدير كشف اليوم المحدد", "#1B5E20");
+        btnExpDaily.Click += (s, e) => ExportDailyReport(_selectedDate, swWa.Checked, swExcel.Checked, swPdf.Checked);
+
+        var btnConsecutiveAbs = MakeActionBtn("🚨 كشف الغياب المتتالي للواتساب", "#BF360C");
+        btnConsecutiveAbs.Click += (s, e) => ShareConsecutiveAbsencesReport();
+
+        var btnImpFile = MakeActionBtn("📥 استيراد ملف (.xlsx / .csv / .txt)", "#0277BD");
+        btnImpFile.Click += (s, e) => LaunchFileImportPicker();
+
+        dailyCard.AddView(btnExpDaily);
+        dailyCard.AddView(btnConsecutiveAbs);
+        dailyCard.AddView(btnImpFile);
+        container.AddView(dailyCard);
+
+        var rangeCard = MakeCard();
+        rangeCard.AddView(MakeCardTitle("📈 التقرير الشهري ولوحة الشرف"));
+
+        _btnRangeStart = MakeSmallBtn($"من تاريخ: {_rangeStart} ({ArabicHelper.ToHijriFromIso(_rangeStart)})", ColTabActiveBg, ColTabActiveTxt);
+        _btnRangeStart.Click += (s, e) => ShowDatePicker(_rangeStart, d => { _rangeStart = d; _btnRangeStart.Text = $"من تاريخ: {_rangeStart} ({ArabicHelper.ToHijriFromIso(_rangeStart)})"; });
+
+        _btnRangeEnd = MakeSmallBtn($"إلى تاريخ: {_rangeEnd} ({ArabicHelper.ToHijriFromIso(_rangeEnd)})", ColTabActiveBg, ColTabActiveTxt);
+        _btnRangeEnd.Click += (s, e) => ShowDatePicker(_rangeEnd, d => { _rangeEnd = d; _btnRangeEnd.Text = $"إلى تاريخ: {_rangeEnd} ({ArabicHelper.ToHijriFromIso(_rangeEnd)})"; });
+
+        var btnPreview = MakeActionBtn("👁️ معاينة الإحصائيات ولوحة الشرف", "#455A64");
+        btnPreview.Click += (s, e) => PreviewRangeReport();
+
+        var btnExportRange = MakeActionBtn("📤 تصدير التقرير الشامل", "#00695C");
+        btnExportRange.Click += (s, e) => ExportRangeReport(_rangeStart, _rangeEnd, swWa.Checked, swExcel.Checked, swPdf.Checked);
+
+        _tvRangePreview = new TextView(this) { TextSize = 13 };
+        _tvRangePreview.SetPadding(0, Dp(10), 0, 0);
+        _tvRangePreview.SetTextColor(Color.ParseColor(ColText));
+
+        rangeCard.AddView(_btnRangeStart);
+        rangeCard.AddView(_btnRangeEnd);
+        rangeCard.AddView(btnPreview);
+        rangeCard.AddView(btnExportRange);
+        rangeCard.AddView(_tvRangePreview);
+        container.AddView(rangeCard);
+
+        var offDaysCard = MakeCard();
+        offDaysCard.AddView(MakeCardTitle("📅 الإجازات (تُستثنى من الغياب والتقارير)"));
+
+        var tvPeriodTitle = new TextView(this) { Text = "تحديد فترة إجازة (من تاريخ إلى تاريخ):", TextSize = 13 };
+        tvPeriodTitle.SetTextColor(Color.ParseColor(ColAccentTitle));
+        tvPeriodTitle.SetTypeface(null, TypefaceStyle.Bold);
+        offDaysCard.AddView(tvPeriodTitle);
+
+        var (curVStart, curVEnd) = AppDatabase.GetVacationRange(_prefs);
+        string initStart = string.IsNullOrEmpty(curVStart) ? DateTime.Now.ToString("yyyy-MM-dd") : curVStart;
+        string initEnd = string.IsNullOrEmpty(curVEnd) ? DateTime.Now.ToString("yyyy-MM-dd") : curVEnd;
+
+        _btnVacStart = MakeSmallBtn(
+            string.IsNullOrEmpty(curVStart) ? "بداية الإجازة: غير محدد" : $"بداية الإجازة: {curVStart} ({ArabicHelper.ToHijriFromIso(curVStart)})",
+            ColTabActiveBg, ColTabActiveTxt);
+        _btnVacStart.Click += (s, e) =>
+        {
+            var (vs, ve) = AppDatabase.GetVacationRange(_prefs);
+            ShowDatePicker(string.IsNullOrEmpty(vs) ? initStart : vs, d =>
+            {
+                string endVal = string.IsNullOrEmpty(ve) ? d : ve;
+                _prefs.Edit()?.PutString("VacationStart", d)?.PutString("VacationEnd", endVal)?.Apply();
+                UpdateVacationStatusLabel();
+            });
+        };
+
+        _btnVacEnd = MakeSmallBtn(
+            string.IsNullOrEmpty(curVEnd) ? "نهاية الإجازة: غير محدد" : $"نهاية الإجازة: {curVEnd} ({ArabicHelper.ToHijriFromIso(curVEnd)})",
+            ColTabActiveBg, ColTabActiveTxt);
+        _btnVacEnd.Click += (s, e) =>
+        {
+            var (vs, ve) = AppDatabase.GetVacationRange(_prefs);
+            ShowDatePicker(string.IsNullOrEmpty(ve) ? initEnd : ve, d =>
+            {
+                string startVal = string.IsNullOrEmpty(vs) ? d : vs;
+                _prefs.Edit()?.PutString("VacationStart", startVal)?.PutString("VacationEnd", d)?.Apply();
+                UpdateVacationStatusLabel();
+            });
+        };
+
+        var btnClearVac = MakeSmallBtn("✖ إلغاء فترة الإجازة", IsDark ? "#3B1F23" : "#FFEBEE", IsDark ? "#EF9A9A" : "#B71C1C");
+        btnClearVac.Click += (s, e) =>
+        {
+            _prefs.Edit()?.Remove("VacationStart")?.Remove("VacationEnd")?.Apply();
+            UpdateVacationStatusLabel();
+            ShowToast("تم إلغاء فترة الإجازة");
+        };
+
+        _tvVacStatus = new TextView(this) { TextSize = 12 };
+        _tvVacStatus.SetPadding(0, Dp(4), 0, Dp(8));
+        _tvVacStatus.SetTextColor(Color.ParseColor(ColTextSub));
+
+        offDaysCard.AddView(_btnVacStart);
+        offDaysCard.AddView(_btnVacEnd);
+        offDaysCard.AddView(btnClearVac);
+        offDaysCard.AddView(_tvVacStatus);
+        UpdateVacationStatusLabel();
+
+        var tvWeeklyTitle = new TextView(this) { Text = "أيام الإجازة الأسبوعية الثابتة:", TextSize = 13 };
+        tvWeeklyTitle.SetTextColor(Color.ParseColor(ColAccentTitle));
+        tvWeeklyTitle.SetTypeface(null, TypefaceStyle.Bold);
+        tvWeeklyTitle.SetPadding(0, Dp(4), 0, Dp(4));
+        offDaysCard.AddView(tvWeeklyTitle);
+
+        var currentOff = AppDatabase.GetOffDays(_prefs);
+        int[] dayOrder = { 6, 0, 1, 2, 3, 4, 5 };
+        foreach (int dow in dayOrder)
+        {
+            int capturedDow = dow;
+            var cb = new CheckBox(this) { Text = ArabicHelper.GetArabicDayName(dow), Checked = currentOff.Contains(dow) };
+            cb.SetTextColor(Color.ParseColor(ColText));
+            cb.CheckedChange += (s, e) =>
+            {
+                var set = AppDatabase.GetOffDays(_prefs);
+                if (e.IsChecked) set.Add(capturedDow);
+                else set.Remove(capturedDow);
+                _prefs.Edit()?.PutString("OffDays", string.Join(",", set))?.Apply();
+            };
+            offDaysCard.AddView(cb);
+        }
+        container.AddView(offDaysCard);
+
+        var testCard = MakeCard();
+        testCard.AddView(MakeCardTitle("🧪 مختبر البطاقات"));
+        var edtTestSender = MakeEditText("المرسل (اختياري)");
+        var edtTestMsg = MakeEditText("نص البطاقة", "", InputTypes.ClassText | InputTypes.TextFlagMultiLine);
+        EnableInnerVerticalScroll(edtTestMsg, 5, 10);
+
+        var btnRunTest = MakeActionBtn("تحليل وتسجيل الآن", "#4527A0");
+        _tvTestResult = new TextView(this) { TextSize = 13 };
+        _tvTestResult.SetPadding(0, Dp(8), 0, 0);
+        _tvTestResult.SetTextColor(Color.ParseColor(ColText));
+
+        btnRunTest.Click += (s, e) =>
+        {
+            string inputText = edtTestMsg.Text ?? "";
+            string inputSender = edtTestSender.Text ?? "";
+            var multi = CardParser.SplitMultipleMessages(inputText);
+
+            if (multi.Count > 1)
+            {
+                var sbMulti = new StringBuilder();
+                int saved = 0;
+                foreach (var card in multi)
+                {
+                    string useSender = string.IsNullOrWhiteSpace(card.Sender) ? inputSender : card.Sender;
+                    var r = _db.ProcessAndRecordCard(this, useSender, card.CardText, card.Timestamp);
+                    if (!string.IsNullOrEmpty(r.Status))
+                    {
+                        saved++;
+                        string warnTag = r.ProcessedFields.TryGetValue(AppDatabase.WarningFieldKey, out var w) && !string.IsNullOrWhiteSpace(w)
+                            ? $"\n  ⚠️ {w}" : "";
+                        sbMulti.AppendLine($"• {r.StudentName} ({DisplayStatusLabel(r.Status)}) - {r.HijriDate}{warnTag}");
+                    }
+                }
+                int qCnt = _db.GetIgnoredMessagesCount();
+                string qNote = qCnt > 0 ? $"\n📥 راجع صندوق المراجعة ({qCnt} رسالة محوّلة)." : "";
+                _tvTestResult.Text = saved > 0
+                    ? $"✅ تم تحليل وتسجيل {saved} بطاقات بنجاح:\n{sbMulti}{qNote}"
+                    : (qCnt > 0 ? $"📥 تم تحويل البطاقة إلى صندوق المراجعة ({qCnt})." : "⚠️ لم يتم التعرف على النص كبطاقة حضور أو استئذان.");
+                UpdateIgnoredBadges();
+                return;
+            }
+
+            var res = _db.ProcessAndRecordCard(this, inputSender, inputText);
+            UpdateIgnoredBadges();
+            if (string.IsNullOrEmpty(res.Status))
+            {
+                int qCnt = _db.GetIgnoredMessagesCount();
+                _tvTestResult.Text = qCnt > 0
+                    ? $"📥 تم تحويل البطاقة إلى صندوق المراجعة (الإجمالي: {qCnt})."
+                    : "⚠️ لم يتم التعرف على النص كبطاقة حضور أو استئذان.";
+                return;
+            }
+            var sb = new StringBuilder();
+            sb.AppendLine("✅ تم التحليل والتسجيل بنجاح!");
+            sb.AppendLine($"• الطالب: {res.StudentName} ({DisplayStatusLabel(res.Status)})");
+            sb.AppendLine($"• التاريخ: {res.HijriDate} ({res.DateIso})");
+            if (res.ProcessedFields.TryGetValue(AppDatabase.WarningFieldKey, out var singleWarn) && !string.IsNullOrWhiteSpace(singleWarn))
+                sb.AppendLine($"⚠️ {singleWarn}");
+
+            foreach (var kv in res.ProcessedFields)
+            {
+                if (kv.Key == AppDatabase.WarningFieldKey || string.IsNullOrWhiteSpace(kv.Value)) continue;
+                sb.AppendLine($"▫ {kv.Key}: {kv.Value}");
+            }
+            _tvTestResult.Text = sb.ToString();
+        };
+
+        testCard.AddView(edtTestSender);
+        testCard.AddView(edtTestMsg);
+        testCard.AddView(btnRunTest);
+        testCard.AddView(_tvTestResult);
+        container.AddView(testCard);
+
+        scroll.AddView(container);
+        return scroll;
+    }
+
+    private void UpdateVacationStatusLabel()
+    {
+        if (_btnVacStart == null || _btnVacEnd == null || _tvVacStatus == null) return;
+        var (vs, ve) = AppDatabase.GetVacationRange(_prefs);
+        if (string.IsNullOrEmpty(vs) || string.IsNullOrEmpty(ve))
+        {
+            _btnVacStart.Text = "بداية الإجازة: غير محدد";
+            _btnVacEnd.Text = "نهاية الإجازة: غير محدد";
+            _tvVacStatus.Text = "لا توجد فترة إجازة مفعّلة حالياً.";
+        }
+        else
+        {
+            _btnVacStart.Text = $"بداية الإجازة: {vs} ({ArabicHelper.ToHijriFromIso(vs)})";
+            _btnVacEnd.Text = $"نهاية الإجازة: {ve} ({ArabicHelper.ToHijriFromIso(ve)})";
+            _tvVacStatus.Text = $"✅ فترة الإجازة المفعّلة: من {vs} إلى {ve}";
+        }
+    }
+
+    private void ShareConsecutiveAbsencesReport()
+    {
+        var students = _db.GetAllStudents();
+        var offDays = AppDatabase.GetOffDays(_prefs);
+        var streaks = _db.ComputeConsecutiveAbsencesUpTo(_selectedDate, students, offDays, _prefs);
+
+        if (streaks.Count == 0)
+        {
+            ShowToast("لا يوجد طلاب لديهم غياب متتالي (يومين فأكثر) حتى التاريخ المحدد", ToastLength.Long);
+            return;
+        }
+
+        string hijri = ArabicHelper.ToHijriFromIso(_selectedDate);
+        var sb = new StringBuilder();
+        sb.AppendLine("🚨 *كشف المتابعة للغياب المتتالي بدون عذر*");
+        sb.AppendLine($"📅 حتى تاريخ: *{hijri}* ({_selectedDate})");
+        sb.AppendLine("•┈┈┈┈• 🔏 ♾️ 🔏 •┈┈┈┈•\n");
+
+        int i = 0;
+        foreach (var st in students.Where(s => streaks.ContainsKey(s.StudentKey)).OrderByDescending(s => streaks[s.StudentKey]))
+        {
+            i++;
+            int days = streaks[st.StudentKey];
+            sb.AppendLine($"{i}. *{st.Name}* — غياب متتالي: *{days} أيام*");
+        }
+
+        string msg = sb.ToString().TrimEnd();
+        var clip = GetSystemService(ClipboardService) as Android.Content.ClipboardManager;
+        if (clip != null)
+            clip.PrimaryClip = ClipData.NewPlainText("ConsecutiveAbsence", msg);
+
+        var sendIntent = new Intent(Intent.ActionSend);
+        sendIntent.SetType("text/plain");
+        sendIntent.PutExtra(Intent.ExtraText, msg);
+        StartActivity(Intent.CreateChooser(sendIntent, "إرسال كشف الغياب المتتالي"));
+    }
+
+    private string FormatCellForExport(string field, string status, Dictionary<string, string>? fields)
+    {
+        if (field == "السبب")
+        {
+            if (status == "حاضر") return "";
+            if (fields != null && fields.TryGetValue("السبب", out var r) && !string.IsNullOrWhiteSpace(r) && r != "لم يُحدد")
+                return r;
+            return "";
+        }
+
+        if (fields == null) return "";
+        if (fields.TryGetValue(field, out var v) && !string.IsNullOrWhiteSpace(v) && v != "لم يُحدد")
+            return v;
+        return "";
+    }
+
+    private void ExportDailyReport(string targetDate, bool doText, bool doExcel, bool doPdf)
+    {
+        if (!doText && !doExcel && !doPdf)
+        {
+            ShowToast("فعّل صيغة تصدير واحدة على الأقل");
+            return;
+        }
+
+        var students = _db.GetAllStudents();
+        var attendance = _db.GetAttendanceByDate(targetDate);
+        var fields = _db.GetDynamicFields().Where(f => f != "الاسم" && f != "التاريخ" && f != "اليوم").ToList();
+        string hijri = ArabicHelper.ToHijriFromIso(targetDate);
+
+        var excelHeaders = new List<string> { "اسم الطالب", "رقم الهاتف", "الحالة", "الوقت" };
+        excelHeaders.AddRange(fields);
+
+        var pdfHeaders = new List<string> { "اسم الطالب", "الحالة", "الوقت" };
+        pdfHeaders.AddRange(fields);
+
+        var excelRows = new List<List<string>>();
+        var pdfRows = new List<List<string>>();
+        var coveredKeys = new HashSet<string>();
+
+        foreach (var rec in attendance.Values.OrderBy(r => r.Status == "حاضر" ? 0 : r.Status == "مستأذن" ? 1 : 2).ThenBy(r => r.StudentName))
+        {
+            coveredKeys.Add(rec.StudentKey);
+            string timeVal = rec.Status == "غائب" ? "" : rec.RecordTime;
+            string statusDisp = DisplayStatusLabel(rec.Status);
+
+            var eRow = new List<string> { rec.StudentName, rec.StudentPhone, statusDisp, timeVal };
+            var pRow = new List<string> { rec.StudentName, statusDisp, timeVal };
+            foreach (var f in fields)
+            {
+                string cell = FormatCellForExport(f, rec.Status, rec.Fields);
+                eRow.Add(cell);
+                pRow.Add(cell);
+            }
+            excelRows.Add(eRow);
+            pdfRows.Add(pRow);
+        }
+
+        foreach (var st in students.Where(s => !coveredKeys.Contains(s.StudentKey)))
+        {
+            var eRow = new List<string> { st.Name, st.Phone, "غائب", "" };
+            var pRow = new List<string> { st.Name, "غائب", "" };
+            foreach (var _ in fields) { eRow.Add(""); pRow.Add(""); }
+            excelRows.Add(eRow);
+            pdfRows.Add(pRow);
+        }
+
+        if (doExcel)
+        {
+            var sheet = new ExcelXlsxExporter.SheetData { Name = $"كشف {targetDate}", Headers = excelHeaders, Rows = excelRows };
+            byte[] bytes = ExcelXlsxExporter.BuildWorkbook(new List<ExcelXlsxExporter.SheetData> { sheet });
+            string fileName = $"Halaqa_Daily_{targetDate}.xlsx";
+            var (uri, path) = FileExportHelper.SaveToDownloads(this, fileName, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", bytes);
+            ShowToast($"✅ تم حفظ جدول Excel في:\n{path}", ToastLength.Long);
+            if (!doText && !doPdf) FileExportHelper.ShareFile(this, uri, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "مشاركة ملف إكسل");
+        }
+
+        if (doPdf)
+        {
+            byte[] pdfBytes = PdfTableExporter.BuildTablePdf(
+                "كشف الحضور والإنجاز اليومي للحلقة",
+                $"التاريخ الهجري: {hijri}  |  التاريخ الميلادي: {targetDate}",
+                pdfHeaders, pdfRows);
+            string fileName = $"Halaqa_Daily_{targetDate}.pdf";
+            var (uri, path) = FileExportHelper.SaveToDownloads(this, fileName, "application/pdf", pdfBytes);
+            ShowToast($"✅ تم حفظ جدول PDF في:\n{path}", ToastLength.Long);
+            if (!doText) FileExportHelper.ShareFile(this, uri, "application/pdf", "مشاركة ملف PDF");
+        }
+
+        if (doText)
+        {
+            string summary = BuildDailyWhatsAppSummary(targetDate);
+            var sendIntent = new Intent(Intent.ActionSend);
+            sendIntent.SetType("text/plain");
+            sendIntent.PutExtra(Intent.ExtraText, summary);
+            StartActivity(Intent.CreateChooser(sendIntent, "إرسال الكشف"));
+        }
+    }
+
+    private (List<string> ActiveDates, List<(StudentRecord St, int Present, int Excused, int Absent, int Rate, int Verses, string StartRecitation, string EndRecitation)> Summary)
+        ComputeRangeStats(string start, string end)
+    {
+        var offDays = AppDatabase.GetOffDays(_prefs);
+        var students = _db.GetAllStudents();
+        var dates = _db.GetActiveDatesInRange(start, end, offDays, _prefs);
+        var byDay = dates.ToDictionary(d => d, d => _db.GetAttendanceByDate(d));
+        var list = new List<(StudentRecord, int, int, int, int, int, string, string)>();
+
+        foreach (var st in students)
+        {
+            int p = 0, ex = 0;
+            string firstTasmee = "";
+            string lastTasmee = "";
+            var studentDayRecords = new List<AttendanceRecord>();
+
+            foreach (var d in dates)
+            {
+                if (byDay[d].TryGetValue(st.StudentKey, out var rec))
+                {
+                    studentDayRecords.Add(rec);
+                    if (rec.Status == "حاضر")
+                    {
+                        p++;
+                        if (rec.Fields.TryGetValue("التسميع", out var tasVal) &&
+                            !string.IsNullOrWhiteSpace(tasVal) &&
+                            tasVal != "لم يُحدد")
+                        {
+                            string cleanTas = tasVal.Trim();
+                            if (string.IsNullOrEmpty(firstTasmee))
+                                firstTasmee = cleanTas;
+                            lastTasmee = cleanTas;
+                        }
+                    }
+                    else if (rec.Status == "مستأذن") ex++;
+                }
+            }
+
+            if (string.IsNullOrEmpty(firstTasmee)) firstTasmee = "-";
+            if (string.IsNullOrEmpty(lastTasmee)) lastTasmee = "-";
+
+            int uniqueV = AppDatabase.ComputeUniqueVersesForRecords(studentDayRecords);
+            int ab = Math.Max(0, dates.Count - (p + ex));
+            int rate = dates.Count > 0 ? (int)Math.Round(p * 100.0 / dates.Count) : 0;
+            list.Add((st, p, ex, ab, rate, uniqueV, firstTasmee, lastTasmee));
+        }
+        return (dates, list);
+    }
+
+    private void PreviewRangeReport()
+    {
+        var (dates, summary) = ComputeRangeStats(_rangeStart, _rangeEnd);
+        var sb = new StringBuilder();
+        sb.AppendLine($"📅 الفترة: {ArabicHelper.ToHijriFromIso(_rangeStart)} إلى {ArabicHelper.ToHijriFromIso(_rangeEnd)}");
+        sb.AppendLine($"📌 أيام الحلقة الفعلية (بعد استثناء الإجازات): {dates.Count} يوم\n");
+
+        var top = summary.Where(x => x.Verses > 0).OrderByDescending(x => x.Verses).Take(5).ToList();
+        if (top.Count > 0)
+        {
+            sb.AppendLine("🏆 لوحة الشرف (الأكثر تسميعاً للآيات الفريدة):");
+            for (int i = 0; i < top.Count; i++)
+                sb.AppendLine($"  {i + 1}. {top[i].St.Name} — {top[i].Verses} آية ({top[i].Rate}% حضور)");
+            sb.AppendLine();
+        }
+
+        foreach (var item in summary)
+        {
+            sb.AppendLine($"• {item.St.Name}: حاضر {item.Present} | غائب بعذر {item.Excused} | غائب {item.Absent} ({item.Rate}%) | {item.Verses} آية");
+            sb.AppendLine($"  ▶ بداية التسميع: {item.StartRecitation}  |  ⏹ نهاية التسميع: {item.EndRecitation}");
+        }
+        _tvRangePreview.Text = sb.ToString();
+    }
+
+    private void ExportRangeReport(string start, string end, bool doText, bool doExcel, bool doPdf)
+    {
+        if (!doText && !doExcel && !doPdf)
+        {
+            ShowToast("فعّل صيغة تصدير واحدة على الأقل");
+            return;
+        }
+
+        var (dates, summary) = ComputeRangeStats(start, end);
+        var fields = _db.GetDynamicFields().Where(f => f != "الاسم" && f != "التاريخ" && f != "اليوم").ToList();
+        string hStart = ArabicHelper.ToHijriFromIso(start);
+        string hEnd = ArabicHelper.ToHijriFromIso(end);
+
+        var excelSumHeaders = new List<string>
+        {
+            "اسم الطالب", "رقم الهاتف", "أيام الحلقة", "حاضر", "غائب بعذر", "غائب",
+            "نسبة الحضور", "الآيات الفريدة", "بداية التسميع", "نهاية التسميع", "آخر تسميع"
+        };
+        var excelSumRows = summary.Select(x => new List<string>
+        {
+            x.St.Name, x.St.Phone, dates.Count.ToString(),
+            x.Present.ToString(), x.Excused.ToString(), x.Absent.ToString(), $"{x.Rate}%", x.Verses.ToString(),
+            x.StartRecitation, x.EndRecitation,
+            QuranParser.FormatLastProgress(x.St.LastSurahIndex, x.St.LastVerse)
+        }).ToList();
+
+        var pdfSumHeaders = new List<string>
+        {
+            "اسم الطالب", "أيام الحلقة", "حاضر", "غائب بعذر", "غائب",
+            "نسبة الحضور", "الآيات الفريدة", "بداية التسميع", "نهاية التسميع"
+        };
+        var pdfSumRows = summary.Select(x => new List<string>
+        {
+            x.St.Name, dates.Count.ToString(),
+            x.Present.ToString(), x.Excused.ToString(), x.Absent.ToString(), $"{x.Rate}%", x.Verses.ToString(),
+            x.StartRecitation, x.EndRecitation
+        }).ToList();
+
+        if (doExcel)
+        {
+            var detHeaders = new List<string> { "التاريخ الميلادي", "التاريخ الهجري", "اسم الطالب", "رقم الهاتف", "الحالة", "الوقت" };
+            detHeaders.AddRange(fields);
+            var detRows = new List<List<string>>();
+
+            foreach (var d in dates)
+            {
+                string hd = ArabicHelper.ToHijriFromIso(d);
+                var dayMap = _db.GetAttendanceByDate(d);
+                foreach (var x in summary)
+                {
+                    if (dayMap.TryGetValue(x.St.StudentKey, out var rec))
+                    {
+                        var r = new List<string> { d, hd, x.St.Name, x.St.Phone, DisplayStatusLabel(rec.Status), rec.RecordTime };
+                        foreach (var f in fields) r.Add(FormatCellForExport(f, rec.Status, rec.Fields));
+                        detRows.Add(r);
+                    }
+                    else
+                    {
+                        var r = new List<string> { d, hd, x.St.Name, x.St.Phone, "غائب", "" };
+                        foreach (var _ in fields) r.Add("");
+                        detRows.Add(r);
+                    }
+                }
+            }
+
+            var sheets = new List<ExcelXlsxExporter.SheetData>
+            {
+                new() { Name = "ملخص الإحصائيات", Headers = excelSumHeaders, Rows = excelSumRows },
+                new() { Name = "السجل التفصيلي", Headers = detHeaders, Rows = detRows }
+            };
+
+            byte[] bytes = ExcelXlsxExporter.BuildWorkbook(sheets);
+            string fileName = $"Halaqa_Monthly_{start}_to_{end}.xlsx";
+            var (uri, path) = FileExportHelper.SaveToDownloads(this, fileName, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", bytes);
+            ShowToast($"✅ تم حفظ التقرير الشهري Excel:\n{path}", ToastLength.Long);
+            if (!doText && !doPdf) FileExportHelper.ShareFile(this, uri, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "مشاركة التقرير الشهري");
+        }
+
+        if (doPdf)
+        {
+            byte[] pdfBytes = PdfTableExporter.BuildTablePdf(
+                "التقرير الإحصائي الشامل للحلقة",
+                $"من: {hStart} ({start})  إلى: {hEnd} ({end})  |  إجمالي الأيام: {dates.Count}",
+                pdfSumHeaders, pdfSumRows);
+            string fileName = $"Halaqa_Monthly_{start}_to_{end}.pdf";
+            var (uri, path) = FileExportHelper.SaveToDownloads(this, fileName, "application/pdf", pdfBytes);
+            ShowToast($"✅ تم حفظ التقرير الشهري PDF:\n{path}", ToastLength.Long);
+            if (!doText) FileExportHelper.ShareFile(this, uri, "application/pdf", "مشاركة التقرير الشهري PDF");
+        }
+
+        if (doText)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("📈 *التقرير الإحصائي الشامل للحلقة*");
+            sb.AppendLine($"📅 من: *{hStart}* إلى *{hEnd}*");
+            sb.AppendLine($"📌 أيام الحلقة الفعلية: *{dates.Count}* يوم");
+            sb.AppendLine("•┈┈┈┈• 🔏 ♾️ 🔏 •┈┈┈┈•\n");
+
+            var top = summary.Where(x => x.Verses > 0).OrderByDescending(x => x.Verses).Take(5).ToList();
+            if (top.Count > 0)
+            {
+                sb.AppendLine("🏆 *لوحة الشرف (الأكثر تسميعاً للآيات الفريدة):*");
+                for (int k = 0; k < top.Count; k++)
+                    sb.AppendLine($"  {k + 1}. *{top[k].St.Name}* — {top[k].Verses} آية");
+                sb.AppendLine();
+            }
+
+            int i = 0;
+            foreach (var x in summary)
+            {
+                i++;
+                sb.AppendLine($"{i}. *{x.St.Name}*");
+                sb.AppendLine($"   ✅ حاضر: {x.Present} | 🟡 غائب بعذر: {x.Excused} | ❌ غائب: {x.Absent} ({x.Rate}%) | 📖 {x.Verses} آية");
+                sb.AppendLine($"   ▶ بداية التسميع: {x.StartRecitation}");
+                sb.AppendLine($"   ⏹ نهاية التسميع: {x.EndRecitation}");
+                if (i < summary.Count)
+                    sb.AppendLine("──────────");
+            }
+
+            var sendIntent = new Intent(Intent.ActionSend);
+            sendIntent.SetType("text/plain");
+            sendIntent.PutExtra(Intent.ExtraText, sb.ToString());
+            StartActivity(Intent.CreateChooser(sendIntent, "إرسال التقرير الشهري"));
+        }
+    }
+
+    // ============================================================
+    // التبويب 4: الإعدادات + الخيارات المطوّرة + مؤشّر النسخ الاحتياطي + صندوق المراجعة
+    // ============================================================
+    private ScrollView BuildSettingsTab()
+    {
+        var scroll = new ScrollView(this);
+        var container = MakePageLayout();
+
+        var appearanceCard = MakeCard();
+        appearanceCard.AddView(MakeCardTitle("🎨 المظهر وصيغة التسميع"));
+        var swDark = MakeSwitch("🌙 تفعيل الوضع الداكن", IsDark);
+        swDark.CheckedChange += (s, e) =>
+        {
+            _prefs.Edit()?.PutBoolean("DarkMode", e.IsChecked)?.Apply();
+            Recreate();
+        };
+        appearanceCard.AddView(swDark);
+
+        _btnFormatStyle = MakeActionBtn("", "#00695C");
+        UpdateFormatStyleButton();
+        _btnFormatStyle.Click += (s, e) =>
+        {
+            int cur = Math.Clamp(_prefs.GetInt("RecitationFormatStyle", 0), 0, FormatStyleLabels.Length - 1);
+            NewDialog()
+                .SetTitle("اختر الصيغة الموحّدة لعرض التسميع")
+                .SetSingleChoiceItems(FormatStyleLabels, cur, (d, args) =>
+                {
+                    _prefs.Edit()?.PutInt("RecitationFormatStyle", args.Which)?.Apply();
+                    UpdateFormatStyleButton();
+                    ShowToast($"تم اعتماد الصيغة: {FormatStyleLabels[args.Which]}");
+                    (d as Dialog)?.Dismiss();
+                })
+                .SetNegativeButton("إلغاء", (d, args) => { })
+                .Show();
+        };
+        appearanceCard.AddView(_btnFormatStyle);
+        container.AddView(appearanceCard);
+
+        var permCard = MakeCard();
+        permCard.AddView(MakeCardTitle("🔔 الواتساب والإشعارات"));
+        _tvPermStatus = new TextView(this) { TextSize = 13 };
+        _tvPermStatus.SetPadding(0, Dp(4), 0, Dp(8));
+        permCard.AddView(_tvPermStatus);
+
+        var btnPerm = MakeActionBtn("فتح إعدادات صلاحية الإشعارات", "#1B5E20");
+        btnPerm.Click += (s, e) => StartActivity(new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"));
+        permCard.AddView(btnPerm);
+
+        var btnBattery = MakeActionBtn("🔋 استثناء التطبيق من توفير البطارية", "#EF6C00");
+        btnBattery.Click += (s, e) => OpenBatteryOptimizationSettings();
+        permCard.AddView(btnBattery);
+
+        _btnReviewIgnored = MakeActionBtn("📥 صندوق المراجعة والرسائل غير المصنّفة", "#6A1B9A");
+        _btnReviewIgnored.Click += (s, e) => OpenIgnoredMessagesDialog();
+        permCard.AddView(_btnReviewIgnored);
+
+        var btnAdvanced = MakeActionBtn("🛠️ الخيارات المطوّرة", "#37474F");
+        btnAdvanced.Click += (s, e) => OpenAdvancedOptionsDialog();
+        permCard.AddView(btnAdvanced);
+
+        var edtGroup = MakeEditText("اسم مجموعة الواتساب", _prefs.GetString("TargetGroup", "") ?? "");
+        var btnSaveGroup = MakeActionBtn("حفظ اسم المجموعة", "#388E3C");
+        btnSaveGroup.Click += (s, e) =>
+        {
+            _prefs.Edit()?.PutString("TargetGroup", edtGroup.Text?.Trim() ?? "")?.Apply();
+            ShowToast("تم الحفظ");
+        };
+        permCard.AddView(edtGroup);
+        permCard.AddView(btnSaveGroup);
+        container.AddView(permCard);
+
+        var sheikhCard = MakeCard();
+        sheikhCard.AddView(MakeCardTitle("🤲 اسم شيخ الحلقة"));
+        var edtSheikh = MakeEditText("اسم شيخ الحلقة", _prefs.GetString("FixedSheikhName", "") ?? "");
+        var swOverrideSheikh = MakeSwitch("اعتماد هذا الاسم وتجاهل ما يكتبه الطالب", _prefs.GetBoolean("OverrideSheikh", false));
+        swOverrideSheikh.CheckedChange += (s, e) => _prefs.Edit()?.PutBoolean("OverrideSheikh", e.IsChecked)?.Apply();
+
+        var btnSaveSheikh = MakeActionBtn("حفظ اسم الشيخ", "#00695C");
+        btnSaveSheikh.Click += (s, e) =>
+        {
+            string val = edtSheikh.Text?.Trim() ?? "";
+            bool enable = !string.IsNullOrWhiteSpace(val);
+            swOverrideSheikh.Checked = enable;
+            _prefs.Edit()?.PutString("FixedSheikhName", val)?.PutBoolean("OverrideSheikh", enable)?.Apply();
+            ShowToast(enable ? "تم حفظ واعتماد اسم الشيخ" : "تم إلغاء التثبيت");
+        };
+        sheikhCard.AddView(edtSheikh);
+        sheikhCard.AddView(swOverrideSheikh);
+        sheikhCard.AddView(btnSaveSheikh);
+        container.AddView(sheikhCard);
+
+        var backupCard = MakeCard();
+        backupCard.AddView(MakeCardTitle("💾 النسخ الاحتياطي وإدارة السجلات"));
+
+        _tvBackupStatus = new TextView(this) { TextSize = 12 };
+        _tvBackupStatus.SetPadding(0, 0, 0, Dp(6));
+        backupCard.AddView(_tvBackupStatus);
+        UpdateBackupBadge();
+
+        var btnBackupDb = MakeActionBtn("📤 حفظ نسخة احتياطية كاملة (.db)", "#1565C0");
+        btnBackupDb.Click += (s, e) =>
+        {
+            byte[] dbBytes = _db.ExportRawDatabaseBytes();
+            string fileName = $"Halaqa_Backup_{DateTime.Now:yyyy-MM-dd}.db";
+            var (uri, path) = FileExportHelper.SaveToDownloads(this, fileName, "application/octet-stream", dbBytes);
+            AppDatabase.RecordBackupNow(_prefs);
+            UpdateBackupBadge();
+            ShowToast($"✅ تم حفظ النسخة الاحتياطية في:\n{path}", ToastLength.Long);
+            FileExportHelper.ShareFile(this, uri, "application/octet-stream", "مشاركة النسخة الاحتياطية");
+        };
+
+        var btnRestoreDb = MakeActionBtn("📥 استعادة نسخة احتياطية (.db أو .xlsx)", "#2E7D32");
+        btnRestoreDb.Click += (s, e) => LaunchFileImportPicker();
+
+        var btnClearDay = MakeActionBtn("🗑️ مسح سجلات اليوم المحدد في الكشف", "#C62828");
+        btnClearDay.Click += (s, e) =>
+        {
+            ConfirmCriticalAction(
+                "تأكيد مسح سجلات اليوم",
+                $"هل أنت متأكد من حذف جميع سجلات التحضير ليوم {_selectedDate} نهائياً؟",
+                "نعم، احذف سجلات اليوم",
+                () =>
+                {
+                    _db.DeleteAttendanceForDate(_selectedDate);
+                    ShowToast("تم مسح سجلات اليوم المحدد");
+                });
+        };
+
+        backupCard.AddView(btnBackupDb);
+        backupCard.AddView(btnRestoreDb);
+        backupCard.AddView(btnClearDay);
+        container.AddView(backupCard);
+
+        var editCard = MakeCard();
+        editCard.AddView(MakeCardTitle("🔐 تعديل قاعدة البيانات"));
+        var swEdit = MakeSwitch("تفعيل وضع التعديل والحذف", IsEditMode);
+        swEdit.CheckedChange += (s, e) =>
+        {
+            _prefs.Edit()?.PutBoolean("EnableDbEdit", e.IsChecked)?.Apply();
+            RefreshFieldsList();
+            ShowToast(e.IsChecked ? "تم تفعيل وضع التعديل" : "تم قفل التعديل");
+        };
+        editCard.AddView(swEdit);
+        container.AddView(editCard);
+
+        var fieldsCard = MakeCard();
+        fieldsCard.AddView(MakeCardTitle("🗂️ أقسام البطاقة"));
+        var edtNewField = MakeEditText("اسم القسم الجديد");
+        var btnAddField = MakeActionBtn("إضافة القسم", "#00695C");
+        btnAddField.Click += (s, e) =>
+        {
+            if (_db.AddDynamicField(edtNewField.Text ?? ""))
+            {
+                edtNewField.Text = "";
+                RefreshFieldsList();
+                ShowToast("تمت إضافة القسم");
+            }
+        };
+        fieldsCard.AddView(edtNewField);
+        fieldsCard.AddView(btnAddField);
+        _fieldsListContainer = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        fieldsCard.AddView(_fieldsListContainer);
+        container.AddView(fieldsCard);
+
+        var tvDev = new TextView(this)
+        {
+            Text = "تطوير: ياسر عثمان",
+            TextSize = 11,
+            Gravity = GravityFlags.Center
+        };
+        tvDev.SetTextColor(Color.ParseColor(ColTextSub));
+        tvDev.SetPadding(0, Dp(8), 0, Dp(12));
+        container.AddView(tvDev);
+
+        scroll.AddView(container);
+        return scroll;
+    }
+
+    private void UpdateBackupBadge()
+    {
+        if (_tvBackupStatus == null) return;
+        var (label, isOverdue) = AppDatabase.GetLastBackupInfo(_prefs);
+        _tvBackupStatus.Text = label;
+        _tvBackupStatus.SetTextColor(Color.ParseColor(isOverdue
+            ? (IsDark ? "#FFAB91" : "#BF360C")
+            : (IsDark ? "#81C784" : "#2E7D32")));
+    }
+
+    private void OpenAdvancedOptionsDialog()
+    {
+        var scroll = new ScrollView(this);
+        var box = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        box.SetPadding(Dp(16), Dp(10), Dp(16), Dp(10));
+
+        var tvRuleTitle = MakeCardTitle("قواعد التحقق والتسامح الذكي:");
+        box.AddView(tvRuleTitle);
+
+        var swFuzzyHeaders = MakeSwitch(
+            "التسامح الإملائي لعناوين الأقسام بدون نقطتين (مثل: المراجعة الجماعه)",
+            _prefs.GetBoolean("DevFuzzyHeaders", false));
+        swFuzzyHeaders.CheckedChange += (s, e) =>
+            _prefs.Edit()?.PutBoolean("DevFuzzyHeaders", e.IsChecked)?.Apply();
+        box.AddView(swFuzzyHeaders);
+
+        var swSenderMismatch = MakeSwitch(
+            "فحص تطابق اسم البطاقة مع المرسل (يراعي أرقام الطلاب المشتركة)",
+            _prefs.GetBoolean("DevCheckSenderMismatch", false));
+        swSenderMismatch.CheckedChange += (s, e) =>
+            _prefs.Edit()?.PutBoolean("DevCheckSenderMismatch", e.IsChecked)?.Apply();
+        box.AddView(swSenderMismatch);
+
+        var swSurahJump = MakeSwitch(
+            "تنبيه القفزة الكبيرة بين السور (> 5 سور)",
+            _prefs.GetBoolean("DevCheckSurahJump", false));
+        swSurahJump.CheckedChange += (s, e) =>
+            _prefs.Edit()?.PutBoolean("DevCheckSurahJump", e.IsChecked)?.Apply();
+        box.AddView(swSurahJump);
+
+        var swAutoReply = MakeSwitch(
+            "الرد التلقائي على أخطاء التسميع في المجموعة",
+            _prefs.GetBoolean("AutoReplyRecitationErrors", false));
+        swAutoReply.CheckedChange += (s, e) =>
+        {
+            _prefs.Edit()?.PutBoolean("AutoReplyRecitationErrors", e.IsChecked)?.Apply();
+            ShowToast(e.IsChecked ? "تم تفعيل الرد التلقائي على أخطاء التسميع" : "تم إيقاف الرد التلقائي");
+        };
+        box.AddView(swAutoReply);
+
+        var tvReqTitle = new TextView(this) { Text = "\nالأقسام الإجبارية في البطاقة:", TextSize = 13 };
+        tvReqTitle.SetTextColor(Color.ParseColor(ColAccentTitle));
+        tvReqTitle.SetTypeface(null, TypefaceStyle.Bold);
+        box.AddView(tvReqTitle);
+
+        var reqSet = AppDatabase.GetRequiredFields(_prefs);
+        string[] candidateReq = { "التسميع", "المراجعة الفردية", "المراجعة الجماعية", "التجويد", "التلقين" };
+        foreach (var rf in candidateReq)
+        {
+            string captured = rf;
+            var cb = new CheckBox(this) { Text = rf, Checked = reqSet.Contains(rf) };
+            cb.SetTextColor(Color.ParseColor(ColText));
+            cb.CheckedChange += (s, e) =>
+            {
+                var curSet = AppDatabase.GetRequiredFields(_prefs);
+                if (e.IsChecked) curSet.Add(captured);
+                else curSet.Remove(captured);
+                _prefs.Edit()?.PutString("RequiredFields", string.Join("|", curSet))?.Apply();
+            };
+            box.AddView(cb);
+        }
+
+        var tvTplTitle = new TextView(this)
+        {
+            Text = "\nقالب الرد التلقائي (المتغيرات: {الاسم} ، {التنبيه}):",
+            TextSize = 13
+        };
+        tvTplTitle.SetTextColor(Color.ParseColor(ColAccentTitle));
+        tvTplTitle.SetTypeface(null, TypefaceStyle.Bold);
+        box.AddView(tvTplTitle);
+
+        string defaultTpl = "⚠️ تنبيه للأخ ({الاسم}):\n{التنبيه}\nيرجى مراجعة التسميع وتصحيحه مشكوراً.";
+        var edtTpl = MakeEditText("نص قالب الرد التلقائي", _prefs.GetString("TemplateAutoReply", defaultTpl) ?? defaultTpl, InputTypes.ClassText | InputTypes.TextFlagMultiLine);
+        EnableInnerVerticalScroll(edtTpl, 3, 6);
+        box.AddView(edtTpl);
+
+        scroll.AddView(box);
+
+        NewDialog()
+            .SetTitle("🛠️ الخيارات المطوّرة")
+            .SetView(scroll)
+            .SetPositiveButton("حفظ الإعدادات", (s, e) =>
+            {
+                _prefs.Edit()?.PutString("TemplateAutoReply", edtTpl.Text?.Trim() ?? "")?.Apply();
+                ShowToast("تم حفظ الخيارات المطوّرة");
+            })
+            .SetNegativeButton("إغلاق", (s, e) => { })
+            .Show();
+    }
+
+    private void UpdateFormatStyleButton()
+    {
+        if (_btnFormatStyle == null) return;
+        int cur = Math.Clamp(_prefs.GetInt("RecitationFormatStyle", 0), 0, FormatStyleLabels.Length - 1);
+        _btnFormatStyle.Text = $"📖 صيغة التسميع: {FormatStyleLabels[cur]}";
+    }
+
+    private void OpenBatteryOptimizationSettings()
+    {
+        try
+        {
+            var intent = new Intent(Settings.ActionIgnoreBatteryOptimizationSettings);
+            StartActivity(intent);
+            ShowToast("ابحث عن (محضر الحلقة المتكامل) واختر: عدم التحسين / بدون قيود", ToastLength.Long);
+        }
+        catch
+        {
+            try
+            {
+                var fallback = new Intent(Settings.ActionApplicationDetailsSettings);
+                fallback.SetData(Android.Net.Uri.Parse("package:" + PackageName));
+                StartActivity(fallback);
+            }
+            catch { }
+        }
+    }
+
+    private void UpdateIgnoredBadges()
+    {
+        int cnt = _db.GetIgnoredMessagesCount();
+
+        if (_btnIgnoredShortcut != null)
+        {
+            if (cnt > 0)
+            {
+                _btnIgnoredShortcut.Visibility = ViewStates.Visible;
+                _btnIgnoredShortcut.Text = $"📥 صندوق المراجعة ({cnt})";
+            }
+            else
+            {
+                _btnIgnoredShortcut.Visibility = ViewStates.Gone;
+            }
+        }
+
+        if (_btnReviewIgnored != null)
+            _btnReviewIgnored.Text = cnt > 0 ? $"📥 صندوق المراجعة والرسائل غير المصنّفة ({cnt})" : "📥 صندوق المراجعة والرسائل غير المصنّفة (فارغ)";
+
+        if (_tabButtons[3] != null)
+            _tabButtons[3].Text = cnt > 0 ? $"⚙️ ({cnt})\nالإعدادات" : "⚙️\nالإعدادات";
+    }
+
+    private void OpenIgnoredMessagesDialog()
+    {
+        var items = _db.GetIgnoredMessages();
+        if (items.Count == 0)
+        {
+            ShowToast("صندوق المراجعة فارغ");
+            return;
+        }
+
+        string[] previews = items.Select(m =>
+        {
+            string snippet = m.MessageText.Replace("\n", " ");
+            if (snippet.Length > 40) snippet = snippet.Substring(0, 40) + "...";
+            string reasonBadge = string.IsNullOrWhiteSpace(m.ReviewReason) ? "" : $" [{m.ReviewReason}]";
+            return $"{reasonBadge} [{m.ReceivedAt}] {m.Sender}: {snippet}".Trim();
+        }).ToArray();
+
+        NewDialog()
+            .SetTitle($"📥 صندوق المراجعة ({items.Count} رسالة)")
+            .SetItems(previews, (s, args) =>
+            {
+                var msg = items[args.Which];
+                ShowSingleIgnoredMessageDialog(msg);
+            })
+            .SetPositiveButton("🧹 حذف حسب السبب", (s, e) => OpenDeleteIgnoredByReasonDialog())
+            .SetNeutralButton("مسح الكل", (s, e) =>
+            {
+                ConfirmCriticalAction(
+                    "تأكيد مسح صندوق المراجعة",
+                    $"سيتم حذف جميع الرسائل الموجودة في صندوق المراجعة ({items.Count} رسالة) نهائياً. هل أنت متأكد؟",
+                    "نعم، امسح الكل",
+                    () =>
+                    {
+                        _db.ClearIgnoredMessages();
+                        RefreshCurrentTab();
+                        ShowToast("تم مسح صندوق المراجعة بالكامل");
+                    });
+            })
+            .SetNegativeButton("إغلاق", (s, e) => { })
+            .Show();
+    }
+
+    private void OpenDeleteIgnoredByReasonDialog()
+    {
+        var reasons = _db.GetIgnoredMessageReasonsWithCounts();
+        if (reasons.Count == 0)
+        {
+            ShowToast("صندوق المراجعة فارغ");
+            return;
+        }
+
+        string[] labels = reasons.Select(r => $"{r.Reason}  ({r.Count} رسالة)").ToArray();
+        NewDialog()
+            .SetTitle("🧹 اختر السبب لحذف رسائله")
+            .SetItems(labels, (s, args) =>
+            {
+                var chosen = reasons[args.Which];
+                ConfirmCriticalAction(
+                    "تأكيد الحذف حسب السبب",
+                    $"هل تريد حذف جميع الرسائل ({chosen.Count} رسالة) التي سببها:\n{chosen.Reason}؟",
+                    "نعم، احذفها",
+                    () =>
+                    {
+                        int deleted = _db.DeleteIgnoredMessagesByReason(chosen.Reason);
+                        RefreshCurrentTab();
+                        ShowToast($"تم حذف {deleted} رسالة");
+                    });
+            })
+            .SetNegativeButton("إلغاء", (s, e) => { })
+            .Show();
+    }
+
+    private void ShowSingleIgnoredMessageDialog(IgnoredMessageRecord msg)
+    {
+        DateTime? ts = msg.TimestampMs > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(msg.TimestampMs).LocalDateTime : null;
+        string reasonLine = string.IsNullOrWhiteSpace(msg.ReviewReason) ? "" : $"السبب: {msg.ReviewReason}\n";
+
+        var scroll = new ScrollView(this);
+        var box = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        box.SetPadding(Dp(16), Dp(10), Dp(16), Dp(8));
+
+        var tvInfo = new TextView(this)
+        {
+            Text = $"{reasonLine}وقت الاستلام: {msg.ReceivedAt}",
+            TextSize = 12
+        };
+        tvInfo.SetTextColor(Color.ParseColor(ColTextSub));
+        box.AddView(tvInfo);
+
+        var lblSender = new TextView(this) { Text = "المرسل:", TextSize = 12 };
+        lblSender.SetTextColor(Color.ParseColor(ColAccentTitle));
+        lblSender.SetPadding(0, Dp(6), 0, 0);
+        box.AddView(lblSender);
+
+        var edtSender = MakeEditText("اسم أو رقم المرسل", msg.Sender);
+        box.AddView(edtSender);
+
+        var lblBody = new TextView(this) { Text = "نص الرسالة:", TextSize = 12 };
+        lblBody.SetTextColor(Color.ParseColor(ColAccentTitle));
+        lblBody.SetPadding(0, Dp(6), 0, 0);
+        box.AddView(lblBody);
+
+        var edtBody = MakeEditText("نص الرسالة", msg.MessageText, InputTypes.ClassText | InputTypes.TextFlagMultiLine);
+        EnableInnerVerticalScroll(edtBody, 6, 12);
+        box.AddView(edtBody);
+
+        var btnSaveEdit = MakeSmallBtn("💾 حفظ التعديل فقط", IsDark ? "#263238" : "#ECEFF1", ColText);
+        box.AddView(btnSaveEdit);
+
+        var btnAuthorizeSender = MakeActionBtn("🤝 اعتماد هذا المرسل للطالب دائماً", "#0277BD");
+        box.AddView(btnAuthorizeSender);
+
+        var btnApprovePresent = MakeActionBtn("✅ حفظ واعتماد كـ (حاضر)", "#2E7D32");
+        box.AddView(btnApprovePresent);
+
+        var btnApproveExcused = MakeActionBtn("🟡 حفظ واعتماد كـ (غائب بعذر)", "#F57F17");
+        box.AddView(btnApproveExcused);
+
+        var btnDeleteMsg = MakeActionBtn("🗑️ حذف الرسالة", "#C62828");
+        box.AddView(btnDeleteMsg);
+
+        scroll.AddView(box);
+
+        var dialog = NewDialog()
+            .SetTitle("مراجعة وتعديل الرسالة")
+            .SetView(scroll)
+            .SetNegativeButton("إغلاق", (s, e) => { })
+            .Create();
+
+        btnSaveEdit.Click += (s, e) =>
+        {
+            string updatedSender = AppDatabase.CleanPersonDisplayName(edtSender.Text);
+            string updatedText = (edtBody.Text ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(updatedText))
+            {
+                ShowToast("لا يمكن حفظ نص فارغ");
+                return;
+            }
+            _db.UpdateIgnoredMessage(msg.Id, updatedSender, updatedText);
+            dialog.Dismiss();
+            RefreshCurrentTab();
+            ShowToast("✅ تم حفظ التعديلات");
+        };
+
+        btnAuthorizeSender.Click += (s, e) =>
+        {
+            string updatedSender = AppDatabase.CleanPersonDisplayName(edtSender.Text);
+            string updatedText = (edtBody.Text ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(updatedSender))
+            {
+                ShowToast("اسم المرسل فارغ");
+                return;
+            }
+
+            var parsedFields = CardParser.ParseMessage(updatedText, _db.GetDynamicFields(), true);
+            string cardName = parsedFields.TryGetValue("الاسم", out var cn) ? AppDatabase.CleanPersonDisplayName(cn) : "";
+            var matched = _db.FindMatchingStudent(this, updatedSender, cardName);
+            string targetName = matched?.Name ?? cardName;
+
+            if (string.IsNullOrWhiteSpace(targetName))
+            {
+                ShowToast("لم يتم العثور على اسم الطالب داخل نص البطاقة");
+                return;
+            }
+
+            var senderStudent = _db.FindMatchingStudent(this, updatedSender, "");
+            string senderCanonical = senderStudent?.Name ?? updatedSender;
+
+            AppDatabase.AuthorizeSenderForStudent(_prefs, senderCanonical, targetName);
+            AppDatabase.AuthorizeSenderForStudent(_prefs, updatedSender, targetName);
+            ShowToast($"✅ تم اعتماد المرسل ({updatedSender}) للطالب ({targetName}) دائماً", ToastLength.Long);
+        };
+
+        btnApprovePresent.Click += (s, e) =>
+        {
+            string updatedSender = AppDatabase.CleanPersonDisplayName(edtSender.Text);
+            string updatedText = (edtBody.Text ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(updatedText))
+            {
+                ShowToast("لا يمكن اعتماد رسالة فارغة");
+                return;
+            }
+            _db.UpdateIgnoredMessage(msg.Id, updatedSender, updatedText);
+            _db.ProcessAndRecordCard(this, updatedSender, updatedText, ts, forcedStatus: "حاضر", bypassReviewQueue: true);
+            _db.DeleteIgnoredMessage(msg.Id);
+            dialog.Dismiss();
+            RefreshCurrentTab();
+            ShowToast("✅ تم اعتماد الرسالة وتسجيل الحضور");
+        };
+
+        btnApproveExcused.Click += (s, e) =>
+        {
+            string updatedSender = AppDatabase.CleanPersonDisplayName(edtSender.Text);
+            string updatedText = (edtBody.Text ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(updatedText))
+            {
+                ShowToast("لا يمكن اعتماد رسالة فارغة");
+                return;
+            }
+            _db.UpdateIgnoredMessage(msg.Id, updatedSender, updatedText);
+            _db.ProcessAndRecordCard(this, updatedSender, updatedText, ts, forcedStatus: "مستأذن", bypassReviewQueue: true);
+            _db.DeleteIgnoredMessage(msg.Id);
+            dialog.Dismiss();
+            RefreshCurrentTab();
+            ShowToast("🟡 تم اعتماد الرسالة وتسجيل الغياب بعذر");
+        };
+
+        btnDeleteMsg.Click += (s, e) =>
+        {
+            ConfirmCriticalAction(
+                "تأكيد حذف الرسالة",
+                "هل أنت متأكد من حذف هذه الرسالة من صندوق المراجعة؟",
+                "نعم، احذفها",
+                () =>
+                {
+                    _db.DeleteIgnoredMessage(msg.Id);
+                    dialog.Dismiss();
+                    RefreshCurrentTab();
+                    ShowToast("تم حذف الرسالة");
+                });
+        };
+
+        dialog.Show();
+    }
+
+    private void UpdatePermissionBadge()
+    {
+        if (_tvPermStatus == null) return;
+        string enabled = Settings.Secure.GetString(ContentResolver, "enabled_notification_listeners") ?? "";
+        bool granted = enabled.Contains(PackageName ?? "halaqaattendance");
+
+        var pm = GetSystemService(PowerService) as PowerManager;
+        bool batteryFree = Build.VERSION.SdkInt < BuildVersionCodes.M ||
+                           (pm != null && pm.IsIgnoringBatteryOptimizations(PackageName ?? ""));
+
+        string notifLine = granted ? "✅ صلاحية قراءة الإشعارات: مفعّلة" : "❌ صلاحية قراءة الإشعارات: غير مفعّلة";
+        string battLine = batteryFree ? "✅ استثناء البطارية: مفعّل (يعمل دون توقف)" : "⚠️ استثناء البطارية: غير مفعّل (يُنصح بتفعيله)";
+
+        _tvPermStatus.Text = $"{notifLine}\n{battLine}";
+        _tvPermStatus.SetTextColor(Color.ParseColor(granted ? (IsDark ? "#81C784" : "#2E7D32") : (IsDark ? "#EF9A9A" : "#C62828")));
+    }
+
+    private void RefreshFieldsList()
+    {
+        if (_fieldsListContainer == null) return;
+        _fieldsListContainer.RemoveAllViews();
+        foreach (var f in _db.GetDynamicFields())
+        {
+            var row = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+            row.SetPadding(0, Dp(4), 0, Dp(4));
+            var tv = new TextView(this)
+            {
+                Text = $"• {f}",
+                TextSize = 14,
+                LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f)
+            };
+            tv.SetTextColor(Color.ParseColor(ColText));
+            row.AddView(tv);
+
+            if (IsEditMode)
+            {
+                var btnEd = MakeSmallBtn("تعديل/حذف", IsDark ? "#3B1F23" : "#FFEBEE", IsDark ? "#EF9A9A" : "#B71C1C");
+                btnEd.Click += (s, e) => ShowEditFieldDialog(f);
+                row.AddView(btnEd);
+            }
+            _fieldsListContainer.AddView(row);
+        }
+    }
+
+    private void ShowEditFieldDialog(string oldKey)
+    {
+        var edt = MakeEditText("اسم القسم", oldKey);
+        NewDialog()
+            .SetTitle($"تعديل القسم: {oldKey}")
+            .SetView(edt)
+            .SetPositiveButton("حفظ", (s, e) => { _db.UpdateDynamicField(oldKey, edt.Text ?? oldKey); RefreshFieldsList(); })
+            .SetNeutralButton("حذف القسم", (s, e) =>
+            {
+                ConfirmCriticalAction(
+                    "تأكيد حذف القسم",
+                    $"هل أنت متأكد من حذف القسم ({oldKey}) من قائمة أقسام البطاقة؟",
+                    "نعم، احذف القسم",
+                    () =>
+                    {
+                        _db.DeleteDynamicField(oldKey);
+                        RefreshFieldsList();
+                        ShowToast($"تم حذف القسم ({oldKey})");
+                    });
+            })
+            .SetNegativeButton("إلغاء", (s, e) => { })
+            .Show();
+    }
+
+    // ============================================================
+    // أدوات التصميم الموحدة للوضعين الفاتح والداكن + التمرير داخل مربعات النص
+    // ============================================================
+    private void EnableInnerVerticalScroll(EditText edt, int minLines, int maxLines)
+    {
+        edt.SetSingleLine(false);
+        edt.SetHorizontallyScrolling(false);
+        edt.SetMinLines(minLines);
+        edt.SetMaxLines(maxLines);
+        edt.Gravity = GravityFlags.Top | GravityFlags.Start;
+        edt.VerticalScrollBarEnabled = true;
+        edt.MovementMethod = ScrollingMovementMethod.Instance;
+        edt.Touch += (s, e) =>
+        {
+            if (s is View v && e.Event != null)
+            {
+                if (e.Event.Action == MotionEventActions.Down || e.Event.Action == MotionEventActions.Move)
+                    v.Parent?.RequestDisallowInterceptTouchEvent(true);
+                else if (e.Event.Action == MotionEventActions.Up || e.Event.Action == MotionEventActions.Cancel)
+                    v.Parent?.RequestDisallowInterceptTouchEvent(false);
+            }
+            e.Handled = false;
+        };
+    }
+
+    private LinearLayout MakePageLayout()
+    {
+        var l = new LinearLayout(this)
+        {
+            Orientation = Orientation.Vertical,
+            LayoutParameters = new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent)
+        };
+        l.SetPadding(Dp(12), Dp(12), Dp(12), Dp(24));
+        return l;
+    }
+
+    private LinearLayout MakeCard()
+    {
+        var card = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        card.SetPadding(Dp(14), Dp(14), Dp(14), Dp(14));
+        var bg = new GradientDrawable();
+        bg.SetCornerRadius(Dp(12));
+        bg.SetColor(Color.ParseColor(ColCard));
+        bg.SetStroke(1, Color.ParseColor(ColCardBorder));
+        card.Background = bg;
+        card.Elevation = Dp(2);
+        card.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { BottomMargin = Dp(12) };
+        return card;
+    }
+
+    private TextView MakeCardTitle(string text)
+    {
+        var tv = new TextView(this) { Text = text, TextSize = 15 };
+        tv.SetTextColor(Color.ParseColor(ColAccentTitle));

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          package="com.yasser.halaqaattendance">
+
+  <uses-permission android:name="android.permission.READ_CONTACTS" />
+  <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
+  <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+
+  <application android:allowBackup="true"
+               android:label="محضر الحلقة المتكامل"
+               android:supportsRtl="true"
+               android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+</manifest>
