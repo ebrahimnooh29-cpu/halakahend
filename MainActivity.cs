@@ -2481,6 +2481,7 @@ btnMergeDb.Click += (s, e) =>
 
         backupCard.AddView(btnBackupDb);
         backupCard.AddView(btnRestoreDb);
+        backupCard.AddView(btnMergeDb);
         backupCard.AddView(btnClearDay);
         container.AddView(backupCard);
 
