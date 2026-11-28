@@ -14,6 +14,7 @@ using Android.Widget;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
@@ -330,41 +331,40 @@ public class MainActivity : Activity
 
             ProcessSelectedImportFile(fileUri);
         }
-        else if (requestCode == RequestPickMergeDb && resultCode == Result.Ok && data?.Data != null)
-{
-    try
-    {
-        using var stream = ContentResolver?.OpenInputStream(data.Data);
-        if (stream == null)
+        else if (requestCode == RequestPickMergeDb && resultCode == Result.Ok && fileUri != null)
         {
-            Toast.MakeText(this, "تعذر قراءة الملف المختار", ToastLength.Short)?.Show();
-            return;
-        }
+            try
+            {
+                using var stream = ContentResolver?.OpenInputStream(fileUri);
+                if (stream == null)
+                {
+                    ShowToast("تعذر قراءة الملف المختار");
+                    return;
+                }
 
-        using var ms = new MemoryStream();
-        stream.CopyTo(ms);
-        var (ok, summary) = _db.MergeExternalDatabaseBytes(ms.ToArray());
+                using var ms = new MemoryStream();
+                stream.CopyTo(ms);
+                var (ok, summary) = _db.MergeExternalDatabaseBytes(ms.ToArray());
 
-        if (ok)
-        {
-            RefreshCurrentTab();
-            new AlertDialog.Builder(this)
-                .SetTitle("نتيجة الدمج")
-                .SetMessage(summary)
-                .SetPositiveButton("حسناً", (d, w) => { })
-                .Show();
+                if (ok)
+                {
+                    RefreshCurrentTab();
+                    NewDialog()
+                        .SetTitle("نتيجة الدمج")
+                        .SetMessage(summary)
+                        .SetPositiveButton("حسناً", (d, w) => { })
+                        .Show();
+                }
+                else
+                {
+                    ShowToast(summary, ToastLength.Long);
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowToast($"خطأ: {ex.Message}", ToastLength.Long);
+            }
         }
-        else
-        {
-            Toast.MakeText(this, summary, ToastLength.Long)?.Show();
-        }
-    }
-    catch (Exception ex)
-    {
-        Toast.MakeText(this, $"خطأ: {ex.Message}", ToastLength.Long)?.Show();
-    }
-}
-
     }
 
     private void ProcessSelectedImportFile(Android.Net.Uri fileUri)
@@ -1151,9 +1151,14 @@ public class MainActivity : Activity
         string key, string phone, string name, string targetDate,
         AttendanceRecord? rec, List<string> fields, Action onSaved)
     {
-        var scroll = new ScrollView(this);
+        var dialogRoot = new LinearLayout(this) { Orientation = Orientation.Vertical };
+
+        var scroll = new ScrollView(this)
+        {
+            LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(340))
+        };
         var box = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        box.SetPadding(Dp(18), Dp(10), Dp(18), Dp(10));
+        box.SetPadding(Dp(18), Dp(10), Dp(18), Dp(14));
 
         var tvDateInfo = new TextView(this)
         {
@@ -1170,12 +1175,40 @@ public class MainActivity : Activity
             if (f == "الاسم" || f == "التاريخ" || f == "اليوم") continue;
             var lbl = new TextView(this) { Text = f, TextSize = 13 };
             lbl.SetTextColor(Color.ParseColor(ColAccentTitle));
+            lbl.SetPadding(0, Dp(6), 0, 0);
             var edt = MakeEditText(f, (rec != null && rec.Fields.TryGetValue(f, out var val) && val != "لم يُحدد") ? val : "");
             box.AddView(lbl);
             box.AddView(edt);
             inputs[f] = edt;
         }
         scroll.AddView(box);
+        dialogRoot.AddView(scroll);
+
+        // فاصل علوي فوق شريط أزرار الحفظ الثابت
+        var sep = new View(this)
+        {
+            LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(1))
+        };
+        sep.SetBackgroundColor(Color.ParseColor(ColCardBorder));
+        dialogRoot.AddView(sep);
+
+        // شريط الأزرار الثابت (حاضر | بعذر | غائب) — دائماً ظاهر ولا يختفي مع التمرير
+        var actionBar = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        actionBar.SetPadding(Dp(12), Dp(10), Dp(12), Dp(8));
+        actionBar.SetBackgroundColor(Color.ParseColor(IsDark ? "#141720" : "#F5F7FA"));
+
+        var btnPresent = MakeSmallBtn("✅ حاضر", "#2E7D32", "#FFFFFF");
+        var btnExcused = MakeSmallBtn("🟡 بعذر", "#F57F17", "#FFFFFF");
+        var btnAbsent = MakeSmallBtn("❌ غائب", "#C62828", "#FFFFFF");
+
+        btnPresent.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { LeftMargin = Dp(4) };
+        btnExcused.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { LeftMargin = Dp(4), RightMargin = Dp(4) };
+        btnAbsent.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { RightMargin = Dp(4) };
+
+        actionBar.AddView(btnPresent);
+        actionBar.AddView(btnExcused);
+        actionBar.AddView(btnAbsent);
+        dialogRoot.AddView(actionBar);
 
         Dictionary<string, string> Collect(string status)
         {
@@ -1188,13 +1221,32 @@ public class MainActivity : Activity
             return dict;
         }
 
-        NewDialog()
+        var dialog = NewDialog()
             .SetTitle($"تعديل سجل: {name}")
-            .SetView(scroll)
-            .SetPositiveButton("حفظ (حاضر)", (s, e) => { _db.ManualUpdateAttendance(key, phone, name, targetDate, "حاضر", Collect("حاضر")); onSaved(); })
-            .SetNeutralButton("حفظ (غائب بعذر)", (s, e) => { _db.ManualUpdateAttendance(key, phone, name, targetDate, "مستأذن", Collect("مستأذن")); onSaved(); })
-            .SetNegativeButton("تسجيل (غائب)", (s, e) => { _db.ManualUpdateAttendance(key, phone, name, targetDate, "غائب", Collect("غائب")); onSaved(); })
-            .Show();
+            .SetView(dialogRoot)
+            .SetNegativeButton("إلغاء", (s, e) => { })
+            .Create();
+
+        btnPresent.Click += (s, e) =>
+        {
+            _db.ManualUpdateAttendance(key, phone, name, targetDate, "حاضر", Collect("حاضر"));
+            onSaved();
+            dialog.Dismiss();
+        };
+        btnExcused.Click += (s, e) =>
+        {
+            _db.ManualUpdateAttendance(key, phone, name, targetDate, "مستأذن", Collect("مستأذن"));
+            onSaved();
+            dialog.Dismiss();
+        };
+        btnAbsent.Click += (s, e) =>
+        {
+            _db.ManualUpdateAttendance(key, phone, name, targetDate, "غائب", Collect("غائب"));
+            onSaved();
+            dialog.Dismiss();
+        };
+
+        dialog.Show();
     }
 
     // ============================================================
@@ -1356,9 +1408,10 @@ public class MainActivity : Activity
 
         var timelineScroll = new ScrollView(this)
         {
-            LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(360))
+            LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(340))
         };
         var timelineHost = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        timelineHost.SetPadding(0, Dp(4), 0, Dp(40)); // هامش سفلي لمنع قص أو اختفاء الأزرار الأخيرة
         timelineScroll.AddView(timelineHost);
 
         void RenderProfile()
@@ -1516,7 +1569,7 @@ public class MainActivity : Activity
 
             if (combinedDates.Count > daysLimit)
             {
-                var btnMore = MakeSmallBtn($"عرض المزيد (الإجمالي {combinedDates.Count} يوم)", IsDark ? "#1E293B" : "#E3F2FD", IsDark ? "#90CAF9" : "#0D47A1");
+                var btnMore = MakeActionBtn($"⬇️ عرض المزيد (الإجمالي {combinedDates.Count} يوم)", "#1565C0");
                 btnMore.Click += (s, e) => { daysLimit += 120; RenderProfile(); };
                 timelineHost.AddView(btnMore);
             }
@@ -1919,10 +1972,26 @@ public class MainActivity : Activity
         var edtTestMsg = MakeEditText("نص البطاقة", "", InputTypes.ClassText | InputTypes.TextFlagMultiLine);
         EnableInnerVerticalScroll(edtTestMsg, 5, 10);
 
+        var testBtnRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        testBtnRow.SetPadding(0, Dp(8), 0, 0);
+
         var btnRunTest = MakeActionBtn("تحليل وتسجيل الآن", "#4527A0");
+        btnRunTest.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1.7f) { LeftMargin = Dp(4) };
+
+        var btnClearTest = MakeActionBtn("🗑️ تفريغ", "#C62828");
+        btnClearTest.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 0.8f) { RightMargin = Dp(4) };
+
         _tvTestResult = new TextView(this) { TextSize = 13 };
         _tvTestResult.SetPadding(0, Dp(8), 0, 0);
         _tvTestResult.SetTextColor(Color.ParseColor(ColText));
+
+        btnClearTest.Click += (s, e) =>
+        {
+            edtTestSender.Text = "";
+            edtTestMsg.Text = "";
+            _tvTestResult.Text = "";
+            ShowToast("تم تفريغ الحقول");
+        };
 
         btnRunTest.Click += (s, e) =>
         {
@@ -1980,9 +2049,12 @@ public class MainActivity : Activity
             _tvTestResult.Text = sb.ToString();
         };
 
+        testBtnRow.AddView(btnRunTest);
+        testBtnRow.AddView(btnClearTest);
+
         testCard.AddView(edtTestSender);
         testCard.AddView(edtTestMsg);
-        testCard.AddView(btnRunTest);
+        testCard.AddView(testBtnRow);
         testCard.AddView(_tvTestResult);
         container.AddView(testCard);
 
@@ -2184,7 +2256,10 @@ public class MainActivity : Activity
                             lastTasmee = cleanTas;
                         }
                     }
-                    else if (rec.Status == "مستأذن") ex++;
+                    else if (rec.Status == "مستأذن")
+                    {
+                        ex++;
+                    }
                 }
             }
 
@@ -2196,8 +2271,9 @@ public class MainActivity : Activity
             int rate = stDates.Count > 0 ? (int)Math.Round(p * 100.0 / stDates.Count) : 0;
             list.Add((st, p, ex, ab, rate, uniqueV, firstTasmee, lastTasmee));
         }
+
         return (dates, list);
-}
+    }
 
     private void PreviewRangeReport()
     {
@@ -2297,7 +2373,7 @@ public class MainActivity : Activity
             byte[] bytes = ExcelXlsxExporter.BuildWorkbook(sheets);
             string fileName = $"Halaqa_Monthly_{start}_to_{end}.xlsx";
             var (uri, path) = FileExportHelper.SaveToDownloads(this, fileName, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", bytes);
-            ShowToast($" تم ححفظ التقرير الشهري Excel:\n{path}", ToastLength.Long);
+            ShowToast($"✅ تم حفظ التقرير الشهري Excel:\n{path}", ToastLength.Long);
             if (!doText && !doPdf) FileExportHelper.ShareFile(this, uri, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "مشاركة التقرير الشهري");
         }
 
@@ -2385,16 +2461,6 @@ public class MainActivity : Activity
                 .Show();
         };
         appearanceCard.AddView(_btnFormatStyle);
-                var swFromFirst = MakeSwitch(
-            "بدء احتساب الغياب من أول حضور للطالب",
-            _prefs.GetBoolean("CountAbsenceFromFirstAttendance", false));
-        swFromFirst.CheckedChange += (s, e) =>
-        {
-            _prefs.Edit()?.PutBoolean("CountAbsenceFromFirstAttendance", e.IsChecked)?.Apply();
-            ShowToast(e.IsChecked ? "سيُحتسب الغياب من أول حضور لكل طالب" : "سيُحتسب الغياب من بداية الفترة للجميع");
-        };
-        appearanceCard.AddView(swFromFirst);
-
         container.AddView(appearanceCard);
 
         var permCard = MakeCard();
@@ -2472,15 +2538,15 @@ public class MainActivity : Activity
 
         var btnRestoreDb = MakeActionBtn("📥 استعادة نسخة احتياطية (.db أو .xlsx)", "#2E7D32");
         btnRestoreDb.Click += (s, e) => LaunchFileImportPicker();
-	    var btnMergeDb = MakeActionBtn("🔀 دمج قاعدة بيانات خارجية (.db)", "#0F766E");
-btnMergeDb.Click += (s, e) =>
-{
-    var intent = new Intent(Intent.ActionGetContent);
-    intent.SetType("*/*");
-    intent.AddCategory(Intent.CategoryOpenable);
-    StartActivityForResult(Intent.CreateChooser(intent, "اختر ملف قاعدة البيانات (.db)"), RequestPickMergeDb);
-};
-// أضفه إلى بطاقة الإعدادات/البيانات المناسبة في BuildSettingsTab
+
+        var btnMergeDb = MakeActionBtn("🔀 دمج قاعدة بيانات خارجية (.db)", "#0F766E");
+        btnMergeDb.Click += (s, e) =>
+        {
+            var intent = new Intent(Intent.ActionGetContent);
+            intent.SetType("*/*");
+            intent.AddCategory(Intent.CategoryOpenable);
+            StartActivityForResult(Intent.CreateChooser(intent, "اختر ملف قاعدة البيانات (.db)"), RequestPickMergeDb);
+        };
 
         var btnClearDay = MakeActionBtn("🗑️ مسح سجلات اليوم المحدد في الكشف", "#C62828");
         btnClearDay.Click += (s, e) =>
@@ -2561,10 +2627,20 @@ btnMergeDb.Click += (s, e) =>
     {
         var scroll = new ScrollView(this);
         var box = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        box.SetPadding(Dp(16), Dp(10), Dp(16), Dp(10));
+        box.SetPadding(Dp(16), Dp(10), Dp(16), Dp(16));
 
         var tvRuleTitle = MakeCardTitle("قواعد التحقق والتسامح الذكي:");
         box.AddView(tvRuleTitle);
+
+        var swFromFirst = MakeSwitch(
+            "بدء احتساب الغياب من أول حضور للطالب",
+            _prefs.GetBoolean("CountAbsenceFromFirstAttendance", false));
+        swFromFirst.CheckedChange += (s, e) =>
+        {
+            _prefs.Edit()?.PutBoolean("CountAbsenceFromFirstAttendance", e.IsChecked)?.Apply();
+            ShowToast(e.IsChecked ? "سيُحتسب الغياب من أول حضور لكل طالب" : "سيُحتسب الغياب من بداية الفترة للجميع");
+        };
+        box.AddView(swFromFirst);
 
         var swFuzzyHeaders = MakeSwitch(
             "التسامح الإملائي لعناوين الأقسام بدون نقطتين (مثل: المراجعة الجماعه)",
@@ -2707,21 +2783,82 @@ btnMergeDb.Click += (s, e) =>
             return;
         }
 
-        string[] previews = items.Select(m =>
+        var scroll = new ScrollView(this)
         {
-            string snippet = m.MessageText.Replace("\n", " ");
-            if (snippet.Length > 40) snippet = snippet.Substring(0, 40) + "...";
-            string reasonBadge = string.IsNullOrWhiteSpace(m.ReviewReason) ? "" : $" [{m.ReviewReason}]";
-            return $"{reasonBadge} [{m.ReceivedAt}] {m.Sender}: {snippet}".Trim();
-        }).ToArray();
+            LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(420))
+        };
+        var listContainer = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        listContainer.SetPadding(Dp(12), Dp(10), Dp(12), Dp(14));
 
-        NewDialog()
-            .SetTitle($"📥 صندوق المراجعة ({items.Count} رسالة)")
-            .SetItems(previews, (s, args) =>
+        AlertDialog? dialog = null;
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            var msg = items[i];
+            string snippet = msg.MessageText.Replace("\n", " ");
+            if (snippet.Length > 55) snippet = snippet.Substring(0, 55) + "...";
+
+            var itemBox = new LinearLayout(this) { Orientation = Orientation.Vertical };
+            itemBox.SetPadding(Dp(10), Dp(10), Dp(10), Dp(10));
+            var itemBg = new GradientDrawable();
+            itemBg.SetCornerRadius(Dp(8));
+            itemBg.SetColor(Color.ParseColor(IsDark ? "#202432" : "#F8FAFC"));
+            itemBg.SetStroke(1, Color.ParseColor(ColCardBorder));
+            itemBox.Background = itemBg;
+
+            if (!string.IsNullOrWhiteSpace(msg.ReviewReason))
             {
-                var msg = items[args.Which];
+                var tvReason = new TextView(this)
+                {
+                    Text = msg.ReviewReason,
+                    TextSize = 13
+                };
+                tvReason.SetTextColor(Color.ParseColor(IsDark ? "#FFD54F" : "#E65100"));
+                tvReason.SetTypeface(null, TypefaceStyle.Bold);
+                itemBox.AddView(tvReason);
+            }
+
+            var tvMeta = new TextView(this)
+            {
+                Text = $"👤 {msg.Sender}  |  ⏰ {msg.ReceivedAt}",
+                TextSize = 12
+            };
+            tvMeta.SetTextColor(Color.ParseColor(ColAccentTitle));
+            tvMeta.SetPadding(0, Dp(3), 0, Dp(3));
+            itemBox.AddView(tvMeta);
+
+            var tvBody = new TextView(this)
+            {
+                Text = snippet,
+                TextSize = 12
+            };
+            tvBody.SetTextColor(Color.ParseColor(ColTextSub));
+            itemBox.AddView(tvBody);
+
+            itemBox.Click += (s, e) =>
+            {
+                dialog?.Dismiss();
                 ShowSingleIgnoredMessageDialog(msg);
-            })
+            };
+
+            listContainer.AddView(itemBox);
+
+            if (i < items.Count - 1)
+            {
+                var divider = new View(this);
+                var lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(1));
+                lp.SetMargins(Dp(6), Dp(8), Dp(6), Dp(8));
+                divider.LayoutParameters = lp;
+                divider.SetBackgroundColor(Color.ParseColor(ColCardBorder));
+                listContainer.AddView(divider);
+            }
+        }
+
+        scroll.AddView(listContainer);
+
+        dialog = NewDialog()
+            .SetTitle($"📥 صندوق المراجعة ({items.Count} رسالة)")
+            .SetView(scroll)
             .SetPositiveButton("🧹 حذف حسب السبب", (s, e) => OpenDeleteIgnoredByReasonDialog())
             .SetNeutralButton("مسح الكل", (s, e) =>
             {
@@ -2737,7 +2874,9 @@ btnMergeDb.Click += (s, e) =>
                     });
             })
             .SetNegativeButton("إغلاق", (s, e) => { })
-            .Show();
+            .Create();
+
+        dialog.Show();
     }
 
     private void OpenDeleteIgnoredByReasonDialog()
@@ -2749,12 +2888,47 @@ btnMergeDb.Click += (s, e) =>
             return;
         }
 
-        string[] labels = reasons.Select(r => $"{r.Reason}  ({r.Count} رسالة)").ToArray();
-        NewDialog()
-            .SetTitle("🧹 اختر السبب لحذف رسائله")
-            .SetItems(labels, (s, args) =>
+        var scroll = new ScrollView(this)
+        {
+            LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(400))
+        };
+        var container = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        container.SetPadding(Dp(12), Dp(10), Dp(12), Dp(14));
+
+        AlertDialog? dialog = null;
+
+        for (int i = 0; i < reasons.Count; i++)
+        {
+            var chosen = reasons[i];
+
+            var rowBox = new LinearLayout(this) { Orientation = Orientation.Vertical };
+            rowBox.SetPadding(Dp(10), Dp(10), Dp(10), Dp(10));
+            var rBg = new GradientDrawable();
+            rBg.SetCornerRadius(Dp(8));
+            rBg.SetColor(Color.ParseColor(IsDark ? "#202432" : "#F8FAFC"));
+            rBg.SetStroke(1, Color.ParseColor(ColCardBorder));
+            rowBox.Background = rBg;
+
+            var tvReason = new TextView(this)
             {
-                var chosen = reasons[args.Which];
+                Text = chosen.Reason,
+                TextSize = 13
+            };
+            tvReason.SetTextColor(Color.ParseColor(ColText));
+            tvReason.SetTypeface(null, TypefaceStyle.Bold);
+            rowBox.AddView(tvReason);
+
+            var tvCnt = new TextView(this)
+            {
+                Text = $"🧹 حذف ({chosen.Count} رسالة)",
+                TextSize = 12
+            };
+            tvCnt.SetTextColor(Color.ParseColor(IsDark ? "#FFAB91" : "#C62828"));
+            tvCnt.SetPadding(0, Dp(4), 0, 0);
+            rowBox.AddView(tvCnt);
+
+            rowBox.Click += (s, e) =>
+            {
                 ConfirmCriticalAction(
                     "تأكيد الحذف حسب السبب",
                     $"هل تريد حذف جميع الرسائل ({chosen.Count} رسالة) التي سببها:\n{chosen.Reason}؟",
@@ -2762,12 +2936,34 @@ btnMergeDb.Click += (s, e) =>
                     () =>
                     {
                         int deleted = _db.DeleteIgnoredMessagesByReason(chosen.Reason);
+                        dialog?.Dismiss();
                         RefreshCurrentTab();
                         ShowToast($"تم حذف {deleted} رسالة");
                     });
-            })
+            };
+
+            container.AddView(rowBox);
+
+            if (i < reasons.Count - 1)
+            {
+                var divider = new View(this);
+                var lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(1));
+                lp.SetMargins(Dp(6), Dp(8), Dp(6), Dp(8));
+                divider.LayoutParameters = lp;
+                divider.SetBackgroundColor(Color.ParseColor(ColCardBorder));
+                container.AddView(divider);
+            }
+        }
+
+        scroll.AddView(container);
+
+        dialog = NewDialog()
+            .SetTitle("🧹 اختر السبب لحذف رسائله")
+            .SetView(scroll)
             .SetNegativeButton("إلغاء", (s, e) => { })
-            .Show();
+            .Create();
+
+        dialog.Show();
     }
 
     private void ShowSingleIgnoredMessageDialog(IgnoredMessageRecord msg)
