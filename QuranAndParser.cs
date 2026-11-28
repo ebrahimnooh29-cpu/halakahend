@@ -1803,13 +1803,13 @@ public static class CardParser
         return results;
     }
 
-    public static DateTime? ParseWhatsAppHeaderTimestamp(string datePart, string timePart, string amPmPart)
+        public static DateTime? ParseWhatsAppHeaderTimestamp(string datePart, string timePart, string amPmPart)
     {
         try
         {
-            var resolved = ArabicHelper.ResolveSmartDate(datePart, null, DateTime.Now);
-            if (!DateTime.TryParseExact(resolved.GregIso, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt))
-                return null;
+            var parsedDate = ArabicHelper.TryParseRawDate(datePart, DateTime.Now);
+            if (!parsedDate.HasValue) return null;
+            var dt = parsedDate.Value;
 
             var tp = timePart.Split(':');
             int hour = int.Parse(tp[0], CultureInfo.InvariantCulture);
