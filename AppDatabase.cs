@@ -78,6 +78,238 @@ public class UnregisteredCandidate
 
 public class AppDatabase : SQLiteOpenHelper
 {
+public (bool Success, string Summary) MergeExternalDatabaseBytes(byte[] extData)
+{
+    if (extData == null || extData.Length < 16 || Encoding.ASCII.GetString(extData, 0, 15) != "SQLite format 3")
+        return (false, "الملف المختار ليس قاعدة بيانات SQLite صالحة.");
+
+    string tempPath = Path.Combine(Path.GetTempPath(), $"merge_ext_{Guid.NewGuid():N}.db");
+    SQLiteDatabase? extDb = null;
+
+    try
+    {
+        File.WriteAllBytes(tempPath, extData);
+        extDb = SQLiteDatabase.OpenDatabase(tempPath, null, DatabaseOpenFlags.OpenReadonly);
+        if (extDb == null)
+            return (false, "تعذر فتح قاعدة البيانات الخارجية للقراءة.");
+
+        int addedFields = 0;
+        int addedStudents = 0;
+        int mergedStudents = 0;
+        int mergedAttendance = 0;
+        int addedIgnored = 0;
+
+        var wDb = WritableDatabase!;
+        wDb.BeginTransaction();
+        BeginBatchCache();
+
+        try
+        {
+            // 1. دمج الحقول الديناميكية
+            try
+            {
+                using var cFields = extDb.RawQuery("SELECT FieldKey FROM DynamicFields", null);
+                while (cFields != null && cFields.MoveToNext())
+                {
+                    string fk = cFields.GetString(0) ?? "";
+                    if (!string.IsNullOrWhiteSpace(fk) && AddDynamicField(fk))
+                        addedFields++;
+                }
+            }
+            catch { }
+
+            // 2. دمج الطلاب (مطابقة بالاسم الموحّد أو المفتاح؛ إن وُجد ندمج الأسماء المستعارة والتقدم، وإلا نضيفه)
+            var currentStudents = GetAllStudentsInternal();
+            var extStudents = new List<StudentRecord>();
+            try
+            {
+                using var cSt = extDb.RawQuery("SELECT Phone, Name, Aliases, LastSurahIndex, LastVerse FROM Students", null);
+                while (cSt != null && cSt.MoveToNext())
+                {
+                    extStudents.Add(new StudentRecord
+                    {
+                        Phone = cSt.GetString(0) ?? "",
+                        Name = cSt.GetString(1) ?? "",
+                        Aliases = cSt.IsNull(2) ? "" : (cSt.GetString(2) ?? ""),
+                        LastSurahIndex = cSt.IsNull(3) ? -1 : cSt.GetInt(3),
+                        LastVerse = cSt.IsNull(4) ? 0 : cSt.GetInt(4)
+                    });
+                }
+            }
+            catch { }
+
+            foreach (var es in extStudents)
+            {
+                string cleanName = CleanPersonDisplayName(es.Name);
+                if (string.IsNullOrWhiteSpace(cleanName) || IsGroupTitleAsName(cleanName))
+                    continue;
+
+                string comp = NormalizePersonCompact(cleanName);
+                var existing = currentStudents.FirstOrDefault(s =>
+                    s.GetAllKnownNames().Any(kn => NormalizePersonCompact(kn) == comp));
+
+                if (existing == null)
+                {
+                    var v = new ContentValues();
+                    v.Put("Phone", ArabicHelper.CleanPhone(es.Phone));
+                    v.Put("Name", cleanName);
+                    v.Put("Aliases", es.Aliases ?? "");
+                    v.Put("LastSurahIndex", es.LastSurahIndex);
+                    v.Put("LastVerse", es.LastVerse);
+                    if (wDb.InsertWithOnConflict("Students", null, v, Conflict.Ignore) != -1)
+                        addedStudents++;
+                }
+                else
+                {
+                    mergedStudents++;
+                    if (string.IsNullOrEmpty(existing.Phone) && !string.IsNullOrEmpty(es.Phone))
+                    {
+                        var pv = new ContentValues();
+                        pv.Put("Phone", ArabicHelper.CleanPhone(es.Phone));
+                        wDb.Update("Students", pv, "Id = ?", new[] { existing.Id.ToString() });
+                    }
+                    foreach (var kn in es.GetAllKnownNames())
+                        AddStudentAlias(existing.Id, kn);
+                }
+            }
+
+            currentStudents = GetAllStudentsInternal();
+
+            // 3. دمج سجلات الحضور والإنجاز (دمج الحقول الفارغة وتفضيل حالة الحضور والآيات الأعلى)
+            try
+            {
+                using var cAtt = extDb.RawQuery(
+                    "SELECT StudentPhone, StudentName, Status, RecordDate, HijriDate, RecordTime, FieldsJson, RecitedVerses FROM Attendance",
+                    null);
+
+                while (cAtt != null && cAtt.MoveToNext())
+                {
+                    string rawPhone = cAtt.GetString(0) ?? "";
+                    string rawName = cAtt.GetString(1) ?? "";
+                    string cleanName = CleanPersonDisplayName(rawName);
+                    if (string.IsNullOrWhiteSpace(cleanName) || IsGroupTitleAsName(cleanName))
+                        continue;
+
+                    string status = cAtt.GetString(2) ?? "حاضر";
+                    string recDate = cAtt.GetString(3) ?? "";
+                    if (string.IsNullOrWhiteSpace(recDate)) continue;
+
+                    string hijri = cAtt.IsNull(4) || string.IsNullOrEmpty(cAtt.GetString(4))
+                        ? ArabicHelper.ToHijriFromIso(recDate)
+                        : cAtt.GetString(4)!;
+                    string recTime = cAtt.GetString(5) ?? "";
+                    var extFields = JsonSerializer.Deserialize<Dictionary<string, string>>(cAtt.GetString(6) ?? "{}") ?? new();
+                    int extVerses = cAtt.IsNull(7) ? 0 : cAtt.GetInt(7);
+
+                    string comp = NormalizePersonCompact(cleanName);
+                    var matchedStudent = currentStudents.FirstOrDefault(s =>
+                        s.GetAllKnownNames().Any(kn => NormalizePersonCompact(kn) == comp));
+
+                    string finalPhone = matchedStudent?.Phone ?? ArabicHelper.CleanPhone(rawPhone);
+                    string finalName = matchedStudent?.Name ?? cleanName;
+                    string finalKey = MakeStudentKey(finalPhone, finalName);
+
+                    var existingDayMap = GetAttendanceByDate(recDate);
+                    if (existingDayMap.TryGetValue(finalKey, out var curRec))
+                    {
+                        string mergedStatus = (curRec.Status != "حاضر" && status == "حاضر") ? "حاضر" : curRec.Status;
+                        var mergedFields = new Dictionary<string, string>(curRec.Fields);
+                        foreach (var kv in extFields)
+                        {
+                            if (!string.IsNullOrWhiteSpace(kv.Value) && kv.Value != "لم يُحدد" &&
+                                (!mergedFields.TryGetValue(kv.Key, out var cv) || string.IsNullOrWhiteSpace(cv) || cv == "لم يُحدد"))
+                            {
+                                mergedFields[kv.Key] = kv.Value;
+                            }
+                        }
+                        mergedFields["الاسم"] = finalName;
+                        if (mergedStatus == "حاضر") mergedFields["السبب"] = "";
+
+                        int mergedVerses = Math.Max(ComputeRecordVerses(curRec), extVerses);
+                        string mHijri = !string.IsNullOrEmpty(curRec.HijriDate) ? curRec.HijriDate : hijri;
+                        string mTime = !string.IsNullOrEmpty(curRec.RecordTime) ? curRec.RecordTime : recTime;
+
+                        SaveAttendanceRow(finalKey, finalPhone, finalName, mergedStatus, recDate, mHijri, mTime, mergedFields, mergedVerses);
+                    }
+                    else
+                    {
+                        extFields["الاسم"] = finalName;
+                        if (status == "حاضر") extFields["السبب"] = "";
+                        SaveAttendanceRow(finalKey, finalPhone, finalName, status, recDate, hijri, recTime, extFields, extVerses);
+                    }
+
+                    mergedAttendance++;
+                }
+            }
+            catch { }
+
+            // 4. دمج رسائل المراجعة غير المكررة
+            try
+            {
+                var existingIgnored = new HashSet<string>(
+                    GetIgnoredMessages().Select(x => $"{x.ReceivedAt}|{ArabicHelper.NormalizeCompact(x.MessageText)}"));
+
+                using var cIg = extDb.RawQuery("SELECT Sender, MessageText, ReceivedAt, TimestampMs, ReviewReason FROM IgnoredMessages", null);
+                while (cIg != null && cIg.MoveToNext())
+                {
+                    string snd = cIg.GetString(0) ?? "";
+                    string txt = cIg.GetString(1) ?? "";
+                    string rAt = cIg.GetString(2) ?? "";
+                    long tsMs = cIg.IsNull(3) ? 0 : cIg.GetLong(3);
+                    string rsn = cIg.IsNull(4) ? "" : (cIg.GetString(4) ?? "");
+
+                    string sig = $"{rAt}|{ArabicHelper.NormalizeCompact(txt)}";
+                    if (!string.IsNullOrWhiteSpace(txt) && existingIgnored.Add(sig))
+                    {
+                        var iv = new ContentValues();
+                        iv.Put("Sender", snd);
+                        iv.Put("MessageText", txt);
+                        iv.Put("ReceivedAt", rAt);
+                        iv.Put("TimestampMs", tsMs);
+                        iv.Put("ReviewReason", rsn);
+                        wDb.Insert("IgnoredMessages", null, iv);
+                        addedIgnored++;
+                    }
+                }
+                TrimIgnoredMessages();
+            }
+            catch { }
+
+            wDb.SetTransactionSuccessful();
+        }
+        finally
+        {
+            EndBatchCache();
+            wDb.EndTransaction();
+        }
+
+        // 5. إعادة حساب التقدم القرآني لكل الطلاب بعد الدمج
+        foreach (var st in GetAllStudents())
+        {
+            try { RecalculateStudentProgress(st.StudentKey, st.Name); } catch { }
+        }
+
+        var sb = new StringBuilder();
+        sb.AppendLine("✅ تم دمج قاعدة البيانات بنجاح:");
+        sb.AppendLine($"• طلاب جدد مضافون: {addedStudents} | طلاب مدموجون: {mergedStudents}");
+        sb.AppendLine($"• سجلات حضور/إنجاز مدموجة: {mergedAttendance}");
+        if (addedFields > 0) sb.AppendLine($"• حقول جديدة مضافة: {addedFields}");
+        if (addedIgnored > 0) sb.AppendLine($"• رسائل مراجعة مضافة: {addedIgnored}");
+
+        return (true, sb.ToString().TrimEnd());
+    }
+    catch (Exception ex)
+    {
+        return (false, $"حدث خطأ أثناء الدمج: {ex.Message}");
+    }
+    finally
+    {
+        try { extDb?.Close(); } catch { }
+        try { extDb?.Dispose(); } catch { }
+        try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+    }
+}
+
     private const string DbName = "HalaqaDB.db";
     private const int DbVersion = 7;
     public const string WarningFieldKey = "_Warning";
