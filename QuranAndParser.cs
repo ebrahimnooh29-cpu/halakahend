@@ -42,7 +42,7 @@ public static class ArabicHelper
         string n = Normalize(text);
         if (n.Contains("احد")) return (int)DayOfWeek.Sunday;
         if (n.Contains("اثنين") || n.Contains("تنين")) return (int)DayOfWeek.Monday;
-        if (n.Contains("ثلاثا") || n.Contains("ثلوث") || n.Contains("ثلاث")) return (int)DayOfWeek.Tuesday;
+        if (n.Contains("ثلاثا") || n.Contains("ثلثا") || n.Contains("ثلوث") || n.Contains("ثلاث")) return (int)DayOfWeek.Tuesday;
         if (n.Contains("اربعا") || n.Contains("ربيعاء") || n.Contains("ربيعا") || n.Contains("ربوع") || n.Contains("اربع")) return (int)DayOfWeek.Wednesday;
         if (n.Contains("خميس")) return (int)DayOfWeek.Thursday;
         if (n.Contains("جمعه")) return (int)DayOfWeek.Friday;
@@ -54,6 +54,8 @@ public static class ArabicHelper
     {
         if (string.IsNullOrWhiteSpace(input)) return "";
         string s = input
+            .Replace("<تم تعديل هذه الرسالة>", " ")
+            .Replace("<This message was edited>", " ")
             .Replace("\u00A0", " ")
             .Replace("\u200B", "").Replace("\u200C", "").Replace("\u200D", "")
             .Replace("\u200E", "").Replace("\u200F", "").Replace("\uFEFF", "")
@@ -62,7 +64,8 @@ public static class ArabicHelper
             .Replace("\u2066", "").Replace("\u2067", "").Replace("\u2068", "").Replace("\u2069", "")
             .Replace("\u0640", "")
             .Replace('：', ':')
-            .Replace("*", "").Replace("_", "").Replace("~", "").Replace("`", "");
+            .Replace("*", "").Replace("~", "").Replace("`", "")
+            .Replace("_", " ");
 
         s = Regex.Replace(s, @"[\uD800-\uDBFF][\uDC00-\uDFFF]", " ");
         s = Regex.Replace(s, @"[\u2500-\u27BF\uFE00-\uFE0F\u2022\u2026\u2300-\u23FF]", " ");
@@ -80,6 +83,7 @@ public static class ArabicHelper
             .Replace('ى', 'ي').Replace('ی', 'ي').Replace('ئ', 'ي')
             .Replace('ؤ', 'و')
             .Replace('ک', 'ك')
+            .Replace('ࢪ', 'ر')
             .Replace('٠', '0').Replace('١', '1').Replace('٢', '2').Replace('٣', '3').Replace('٤', '4')
             .Replace('٥', '5').Replace('٦', '6').Replace('٧', '7').Replace('٨', '8').Replace('٩', '9')
             .Replace('۰', '0').Replace('۱', '1').Replace('۲', '2').Replace('۳', '3').Replace('۴', '4')
@@ -158,6 +162,29 @@ public static class ArabicHelper
         return ToHijriFull(DateTime.Now);
     }
 
+    /// <summary>
+    /// استخراج تاريخين لبطاقة يومين (مثل: 1448/ربيع الثاني/19،20 أو 2026/4/19،20).
+    /// </summary>
+    public static (string Date1Raw, string Date2Raw, bool FoundPair) TryExtractTwoDatesFromRaw(string? rawDate)
+    {
+        if (string.IsNullOrWhiteSpace(rawDate)) return ("", "", false);
+        string norm = Normalize(rawDate);
+
+        var mPair = Regex.Match(norm, @"^(.*?)(\d{1,2})\s*[،,و\-]\s*(\d{1,2})(.*)$");
+        if (mPair.Success)
+        {
+            int d1 = int.Parse(mPair.Groups[2].Value, CultureInfo.InvariantCulture);
+            int d2 = int.Parse(mPair.Groups[3].Value, CultureInfo.InvariantCulture);
+            if (d1 >= 1 && d1 <= 31 && d2 >= 1 && d2 <= 31 && Math.Abs(d2 - d1) <= 2)
+            {
+                string prefix = mPair.Groups[1].Value;
+                string suffix = mPair.Groups[4].Value;
+                return ($"{prefix}{d1}{suffix}".Trim(), $"{prefix}{d2}{suffix}".Trim(), true);
+            }
+        }
+        return ("", "", false);
+    }
+
     public static (string GregIso, string HijriText, string DayName, bool HasDayDateMismatch) ResolveSmartDateDetailed(
         string? rawDate, string? rawDayName, DateTime? messageTimestamp)
     {
@@ -193,8 +220,19 @@ public static class ArabicHelper
                 chosen = cDate.AddDays(-1);
             else if (daysDiffFromAnchor <= 3)
                 chosen = cDate;
-            else if (messageTimestamp.HasValue && daysDiffFromAnchor > 30)
+            else if (messageTimestamp.HasValue && daysDiffFromAnchor > 20)
+            {
+                // حماية من نسخ تاريخ قديم بشهر (مثل 2026/3/8 في شهر 4)
                 chosen = anchor.Date;
+                if (statedDow != -1 && (int)anchor.DayOfWeek != statedDow)
+                {
+                    for (int back = 1; back <= 3; back++)
+                    {
+                        DateTime cand = anchor.Date.AddDays(-back);
+                        if ((int)cand.DayOfWeek == statedDow) { chosen = cand; break; }
+                    }
+                }
+            }
             else
                 chosen = cDate;
         }
@@ -251,85 +289,25 @@ public static class ArabicHelper
     {
         if (string.IsNullOrWhiteSpace(rawDate)) return null;
         string norm = Normalize(rawDate);
+        norm = Regex.Replace(norm, @"/{2,}", "/");
 
-        var m3 = Regex.Match(norm, @"(\d{1,4})\s*[\-/\.\\]\s*(\d{1,2})\s*[\-/\.\\]\s*(\d{1,4})");
-        if (m3.Success)
+        DateTime? numericCandidate = TryParseNumericDate(norm, anchor);
+        DateTime? hijriTextCandidate = TryParseHijriTextDate(norm, anchor);
+        DateTime? gregTextCandidate = TryParseGregorianTextDate(norm, anchor);
+
+        // إذا وُجد تاريخان (ميلادي + هجري نصي) كما في بطاقات الحلقة، نختار الأقرب لتاريخ الإرسال
+        if (numericCandidate.HasValue && hijriTextCandidate.HasValue)
         {
-            int n1 = int.Parse(m3.Groups[1].Value, CultureInfo.InvariantCulture);
-            int n2 = int.Parse(m3.Groups[2].Value, CultureInfo.InvariantCulture);
-            int n3 = int.Parse(m3.Groups[3].Value, CultureInfo.InvariantCulture);
-
-            int year = 0, month = n2, day = 0;
-            bool hintHijri = norm.Contains("هـ") || Regex.IsMatch(norm, @"\d\s*ه\b");
-
-            if (n1 >= 1300) { year = n1; day = n3; }
-            else if (n3 >= 1300) { year = n3; day = n1; }
-            else if (n3 >= 20 && n3 <= 99)
-            {
-                year = (hintHijri || (n3 >= 40 && n3 <= 59)) ? (1400 + n3) : (2000 + n3);
-                day = n1;
-            }
-            else if (n1 >= 20 && n1 <= 99)
-            {
-                year = (hintHijri || (n1 >= 40 && n1 <= 59)) ? (1400 + n1) : (2000 + n1);
-                day = n3;
-            }
-
-            if (month > 12 && day >= 1 && day <= 12)
-                (day, month) = (month, day);
-
-            if (year >= 1400 && year <= 1550)
-            {
-                var hDt = TryHijriToGregorian(year, month, day);
-                if (hDt.HasValue) return hDt;
-            }
-            if (year >= 2000 && year <= 2099 && month >= 1 && month <= 12 && day >= 1 && day <= 31)
-            {
-                try { return new DateTime(year, month, day); } catch { }
-            }
+            double diffNum = Math.Abs((numericCandidate.Value.Date - anchor.Date).TotalDays);
+            double diffHij = Math.Abs((hijriTextCandidate.Value.Date - anchor.Date).TotalDays);
+            if (diffNum > 7 && diffHij <= 7)
+                return hijriTextCandidate;
+            return numericCandidate;
         }
 
-        var mHijriText = Regex.Match(norm, @"\b(\d{1,2})\s+([\u0621-\u064A\s]{3,22}?)(?:\s*[/\-\s]+\s*(14\d{2}|15\d{2}))?(?:\s*ه\b|$|[\s/\-])");
-        if (mHijriText.Success)
-        {
-            int d = int.Parse(mHijriText.Groups[1].Value, CultureInfo.InvariantCulture);
-            int m = ParseHijriMonthName(mHijriText.Groups[2].Value);
-            if (m >= 1 && m <= 12 && d >= 1 && d <= 30)
-            {
-                int y = mHijriText.Groups[3].Success
-                    ? int.Parse(mHijriText.Groups[3].Value, CultureInfo.InvariantCulture)
-                    : GetCurrentHijriYear(anchor);
-
-                var hDt = TryHijriToGregorian(y, m, d);
-                if (hDt.HasValue)
-                {
-                    if (!mHijriText.Groups[3].Success && (hDt.Value.Date - anchor.Date).TotalDays > 30)
-                        hDt = TryHijriToGregorian(y - 1, m, d) ?? hDt;
-                    return hDt;
-                }
-            }
-        }
-
-        var mGregText = Regex.Match(norm, @"\b(\d{1,2})\s+([\u0621-\u064Aa-zA-Z\s]{3,18}?)(?:\s*[/\-\s]+\s*(20\d{2}))?(?:\s*م\b|$|[\s/\-])");
-        if (mGregText.Success)
-        {
-            int d = int.Parse(mGregText.Groups[1].Value, CultureInfo.InvariantCulture);
-            int m = ParseGregorianMonthName(mGregText.Groups[2].Value);
-            if (m >= 1 && m <= 12 && d >= 1 && d <= 31)
-            {
-                int y = mGregText.Groups[3].Success
-                    ? int.Parse(mGregText.Groups[3].Value, CultureInfo.InvariantCulture)
-                    : anchor.Year;
-                try
-                {
-                    var dt = new DateTime(y, m, d);
-                    if (!mGregText.Groups[3].Success && (dt.Date - anchor.Date).TotalDays > 30)
-                        dt = new DateTime(y - 1, m, d);
-                    return dt;
-                }
-                catch { }
-            }
-        }
+        if (numericCandidate.HasValue) return numericCandidate;
+        if (hijriTextCandidate.HasValue) return hijriTextCandidate;
+        if (gregTextCandidate.HasValue) return gregTextCandidate;
 
         var m2 = Regex.Match(norm, @"\b(\d{1,2})\s*[\-/\.\\]\s*(\d{1,2})\b");
         if (m2.Success)
@@ -359,6 +337,127 @@ public static class ArabicHelper
             }
         }
 
+        return null;
+    }
+
+    private static DateTime? TryParseNumericDate(string norm, DateTime anchor)
+    {
+        var m3 = Regex.Match(norm, @"(\d{1,4})\s*[\-/\.\\]\s*(\d{1,4})\s*[\-/\.\\]\s*(\d{1,4})");
+        if (!m3.Success) return null;
+
+        int n1 = int.Parse(m3.Groups[1].Value, CultureInfo.InvariantCulture);
+        int n2 = int.Parse(m3.Groups[2].Value, CultureInfo.InvariantCulture);
+        int n3 = int.Parse(m3.Groups[3].Value, CultureInfo.InvariantCulture);
+
+        int year = 0, month = 0, day = 0;
+        bool hintHijri = norm.Contains("هـ") || Regex.IsMatch(norm, @"\d\s*ه\b");
+
+        if (n1 >= 1300) { year = n1; month = n2; day = n3; }
+        else if (n3 >= 1300) { day = n1; month = n2; year = n3; }
+        else if (n2 >= 1300) { day = n1; year = n2; month = n3; } // مثل: 7 /2026/2/
+        else if (n3 >= 20 && n3 <= 99)
+        {
+            year = (hintHijri || (n3 >= 40 && n3 <= 59)) ? (1400 + n3) : (2000 + n3);
+            day = n1; month = n2;
+        }
+        else if (n1 >= 20 && n1 <= 99)
+        {
+            year = (hintHijri || (n1 >= 40 && n1 <= 59)) ? (1400 + n1) : (2000 + n1);
+            month = n2; day = n3;
+        }
+
+        if (month > 12 && day >= 1 && day <= 12)
+            (day, month) = (month, day);
+
+        if (year >= 1400 && year <= 1550)
+            return TryHijriToGregorian(year, month, day);
+
+        if (year >= 2000 && year <= 2099 && month >= 1 && month <= 12 && day >= 1 && day <= 31)
+        {
+            try { return new DateTime(year, month, day); } catch { }
+        }
+        return null;
+    }
+
+    private static DateTime? TryParseHijriTextDate(string norm, DateTime anchor)
+    {
+        // الصيغة المعكوسة: 1448/صفر/24 أو 1448/ربيع الثاني/19
+        var mRev = Regex.Match(norm, @"\b(14\d{2}|15\d{2})\s*[/\-\s]+\s*([\u0621-\u064A\s]{3,22}?)\s*[/\-\s]+\s*(\d{1,2})\b");
+        if (mRev.Success)
+        {
+            int y = int.Parse(mRev.Groups[1].Value, CultureInfo.InvariantCulture);
+            int m = ParseHijriMonthName(mRev.Groups[2].Value);
+            int d = int.Parse(mRev.Groups[3].Value, CultureInfo.InvariantCulture);
+            if (m >= 1 && m <= 12 && d >= 1 && d <= 30)
+            {
+                var hDt = TryHijriToGregorian(y, m, d);
+                if (hDt.HasValue) return hDt;
+            }
+        }
+
+        // صيغة: شعبان 1447/18 أو رمضان 24
+        var mMonthFirst = Regex.Match(norm, @"\b([\u0621-\u064A]{3,12}(?:\s+(?:الاول|الثاني|الاخر|الاولي|الثانيه|الاخره|القعده|الحجه))?)\s*(?:(14\d{2}|15\d{2})\s*[/\-\s]+)?(\d{1,2})\b");
+        if (mMonthFirst.Success)
+        {
+            int m = ParseHijriMonthName(mMonthFirst.Groups[1].Value);
+            int d = int.Parse(mMonthFirst.Groups[3].Value, CultureInfo.InvariantCulture);
+            if (m >= 1 && m <= 12 && d >= 1 && d <= 30)
+            {
+                int y = mMonthFirst.Groups[2].Success
+                    ? int.Parse(mMonthFirst.Groups[2].Value, CultureInfo.InvariantCulture)
+                    : GetCurrentHijriYear(anchor);
+                var hDt = TryHijriToGregorian(y, m, d);
+                if (hDt.HasValue) return hDt;
+            }
+        }
+
+        // الصيغة القياسية: 19/شوال 1447 أو 19 شوال
+        var mHijriText = Regex.Match(norm, @"\b(\d{1,2})\s*[/\-\s]+\s*([\u0621-\u064A\s]{3,22}?)(?:\s*[/\-\s]*\s*(14\d{2}|15\d{2}))?(?:\s*ه|\b|$)");
+        if (mHijriText.Success)
+        {
+            int d = int.Parse(mHijriText.Groups[1].Value, CultureInfo.InvariantCulture);
+            int m = ParseHijriMonthName(mHijriText.Groups[2].Value);
+            if (m >= 1 && m <= 12 && d >= 1 && d <= 30)
+            {
+                int y = mHijriText.Groups[3].Success
+                    ? int.Parse(mHijriText.Groups[3].Value, CultureInfo.InvariantCulture)
+                    : GetCurrentHijriYear(anchor);
+
+                var hDt = TryHijriToGregorian(y, m, d);
+                if (hDt.HasValue)
+                {
+                    if (!mHijriText.Groups[3].Success && (hDt.Value.Date - anchor.Date).TotalDays > 30)
+                        hDt = TryHijriToGregorian(y - 1, m, d) ?? hDt;
+                    return hDt;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static DateTime? TryParseGregorianTextDate(string norm, DateTime anchor)
+    {
+        var mGregText = Regex.Match(norm, @"\b(\d{1,2})\s+([\u0621-\u064Aa-zA-Z\s]{3,18}?)(?:\s*[/\-\s]+\s*(20\d{2}))?(?:\s*م\b|$|[\s/\-])");
+        if (mGregText.Success)
+        {
+            int d = int.Parse(mGregText.Groups[1].Value, CultureInfo.InvariantCulture);
+            int m = ParseGregorianMonthName(mGregText.Groups[2].Value);
+            if (m >= 1 && m <= 12 && d >= 1 && d <= 31)
+            {
+                int y = mGregText.Groups[3].Success
+                    ? int.Parse(mGregText.Groups[3].Value, CultureInfo.InvariantCulture)
+                    : anchor.Year;
+                try
+                {
+                    var dt = new DateTime(y, m, d);
+                    if (!mGregText.Groups[3].Success && (dt.Date - anchor.Date).TotalDays > 30)
+                        dt = new DateTime(y - 1, m, d);
+                    return dt;
+                }
+                catch { }
+            }
+        }
         return null;
     }
 
@@ -477,8 +576,10 @@ public static class QuranParser
         if (string.IsNullOrWhiteSpace(clean)) return false;
 
         string norm = ArabicHelper.Normalize(clean);
-        if (NonQuranValues.Contains(norm) || norm.StartsWith("لا يوجد") || norm.StartsWith("لايوجد") ||
-            norm.StartsWith("ما تيسر") || norm.StartsWith("ماتيسر"))
+        if (norm.Length <= 1 || NonQuranValues.Contains(norm) ||
+            norm.StartsWith("لا يوجد") || norm.StartsWith("لايوجد") ||
+            norm.StartsWith("ما تيسر") || norm.StartsWith("ماتيسر") ||
+            norm.StartsWith("ما حفظ"))
             return false;
 
         if (ContainsOpenTaSurah(clean)) return true;
@@ -492,32 +593,14 @@ public static class QuranParser
         {
             if (Regex.IsMatch(norm, @"\b(سوره|سور)\b"))
             {
-                string prepared = Regex.Replace(clean, @"([\(\)\[\]،,+\-/:]|[»«]+)", " $1 ");
-                var toks = prepared.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-                bool anySurah = toks.Any(t => TryMatchSurahToken(t, -1, true) != -1);
-                if (!anySurah) return true;
+                var (_, foundS) = TokenizeAndFindSurahs(clean, -1);
+                if (foundS.Count == 0) return true;
             }
             return false;
         }
 
-        string prep = Regex.Replace(clean, @"([\(\)\[\]،,+\-/:]|[»«]+)", " $1 ");
-        var tokens = prep.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-        foreach (var tok in tokens)
-        {
-            if (TryMatchSurahToken(tok, -1, true) != -1)
-                return false;
-        }
-
-        for (int len = 4; len >= 2; len--)
-        {
-            for (int i = 0; i + len <= tokens.Length; i++)
-            {
-                string phrase = Regex.Replace(ArabicHelper.Normalize(string.Join(" ", tokens[i..(i + len)])), @"^و\s*", "");
-                if (Aliases.ContainsKey(phrase)) return false;
-            }
-        }
-
-        return true;
+        var (_, foundAny) = TokenizeAndFindSurahs(clean, -1);
+        return foundAny.Count == 0;
     }
 
     public static string FormatLastProgress(int surahIndex, int lastVerse)
@@ -654,7 +737,8 @@ public static class QuranParser
         { "تبارك", 66 },
         { "نون", 67 },
         { "الدهر", 75 }, { "هل اتي", 75 },
-        { "عم", 77 }, { "عم يتساءلون", 77 }, { "عم يتسالون", 77 }, { "عم يتسايلون", 77 }, { "انبا", 77 },
+        { "عم", 77 }, { "عم يتساءلون", 77 }, { "عم يتسالون", 77 }, { "عم يتسايلون", 77 },
+        { "انبا", 77 }, { "النباء", 77 }, { "نباء", 77 }, { "النبي", 77 },
         { "عبسي", 79 },
         { "الافطار", 81 },
         { "التطفيف", 82 }, { "المطففون", 82 },
@@ -663,14 +747,17 @@ public static class QuranParser
         { "سبح", 86 }, { "الاعلا", 86 }, { "اعلا", 86 },
         { "العاشيه", 87 },
         { "االفجر", 88 },
+        { "اليل", 91 }, { "ليل", 91 },
         { "الضحا", 92 },
         { "الانشراح", 93 }, { "الم نشرح", 93 },
         { "اقرا", 95 },
         { "لم يكن", 97 },
-        { "الزلزال", 98 }, { "اذا زلزلت", 98 },
+        { "الزلزال", 98 }, { "اذا زلزلت", 98 }, { "زلزلت", 98 },
+        { "العاديه", 99 }, { "عاديه", 99 },
+        { "الثكاثر", 101 }, { "ثكاثر", 101 },
         { "ايلاف قريش", 105 }, { "لايلاف قريش", 105 },
         { "ارايت", 106 },
-        { "الكافرين", 108 }, { "كافرين", 108 },
+        { "الكافرين", 108 }, { "كافرين", 108 }, { "الكفرون", 108 }, { "كفرون", 108 },
         { "اذا جاء", 109 },
         { "تبت", 110 }, { "اللهب", 110 }, { "لهب", 110 }, { "ابي لهب", 110 },
         { "التوحيد", 111 }, { "قل هو الله احد", 111 }
@@ -678,9 +765,9 @@ public static class QuranParser
 
     private static readonly HashSet<string> StopWords = new()
     {
-        "من", "الي", "الا", "حتي", "ايه", "ايات", "سوره", "سور", "وجه", "وجهين", "اوجه",
+        "من", "الي", "الا", "حتي", "ايه", "ايات", "سوره", "سور", "يوره", "وجه", "وجهين", "اوجه",
         "صفحه", "صفحتين", "صفحات", "سطر", "اسطر", "ربع", "نصف", "ثمن", "جزء", "جز", "اجزاء",
-        "حزب", "كامله", "كامل", "كلها", "بالكامل", "مع", "ثم", "تم", "لا", "يوجد", "لايوجد",
+        "حزب", "كامله", "كامل", "كلها", "بالكامل", "مع", "ثم", "تم", "تمه", "وا", "لا", "يوجد", "لايوجد",
         "اليوم", "حفظ", "تسميع", "مراجعه", "تلقين", "بدايه", "بدايتها", "نهايه", "نهايتها",
         "اخر", "اخرها", "اول", "اولها", "بقيه", "تكمله", "تتمه", "اواخر", "خواتيم",
         "كل", "في", "عن", "ما", "تيسر", "ماتيسر", "درس", "تجويد", "التجويد", "احكام",
@@ -692,7 +779,7 @@ public static class QuranParser
     private static readonly HashSet<string> NonQuranValues = new()
     {
         "لا يوجد", "لايوجد", "ما تيسر", "ماتيسر", "لا شيء", "لا شي", "لاشيء", "لاشي",
-        "بدون", "ما في", "مافي", "لا", "تم", "نعم", "لا يوجد اليوم"
+        "بدون", "ما في", "مافي", "لا", "تم", "تمه", "نعم", "لا يوجد اليوم", "ء", "ا"
     };
 
     private static string StripAl(string w) =>
@@ -715,6 +802,19 @@ public static class QuranParser
         string token = Regex.Replace(ArabicHelper.Normalize(rawToken), @"[^\u0621-\u064A]", "");
         if (string.IsNullOrEmpty(token) || StopWords.Contains(token) || StopWords.Contains(StripAl(token)))
             return -1;
+
+        // معالجة حذف الألف بعد الواو: ولناس، ولفلق، ولإخلاص، ولكافرون، ولشرح...
+        if (token.StartsWith("ول") && token.Length >= 4)
+        {
+            string asAl = "ال" + token.Substring(2);
+            int mWlExact = MatchSingleCandidate(asAl, lastSurahIndex, false);
+            if (mWlExact != -1) return mWlExact;
+            if (allowFuzzy)
+            {
+                int mWlFuzzy = MatchSingleCandidate(asAl, lastSurahIndex, true);
+                if (mWlFuzzy != -1) return mWlFuzzy;
+            }
+        }
 
         string candidate = token;
         if ((candidate.StartsWith("و") || candidate.StartsWith("ب")) &&
@@ -807,7 +907,9 @@ public static class QuranParser
     private static (string[] Tokens, List<(int SurahIdx, int StartTok, int EndTok)> Found) TokenizeAndFindSurahs(
         string cleanRaw, int studentLastSurahIndex)
     {
-        string prepared = Regex.Replace(cleanRaw, @"([\(\)\[\]،,+\-/:]|[»«]+)", " $1 ");
+        // فك التصاق سورتين بلا مسافة مثل: الناسوولفلق، البلدولفجر، الثكاثرولقارعه
+        string unglued = Regex.Replace(cleanRaw, @"(?<=[\u0621-\u064A]{3})(و+ل(?=[\u0621-\u064A]{3}))", " $1");
+        string prepared = Regex.Replace(unglued, @"([\(\)\[\]،,+\-/:_\.]|[»«]+)", " $1 ");
         var tokens = prepared.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
         var found = new List<(int SurahIdx, int StartTok, int EndTok)>();
 
@@ -861,7 +963,7 @@ public static class QuranParser
         string norm = ArabicHelper.Normalize(segment);
 
         var rangeMatch = Regex.Match(norm,
-            @"(?:من\s*)?(?:ايه\s*|الايه\s*|رقم\s*)?(\d{1,3})\s*(?:الي|الا|حتي|للايه|لايه|(?:[»«]\s*)+|(?:[><]\s*)+|-|–|—|~|:|ل|لـ|\.{2,})\s*(?:ايه\s*|الايه\s*|رقم\s*)?(\d{1,3})");
+            @"(?:من\s*)?(?:ايه\s*|الايه\s*|رقم\s*)?(\d{1,3})\s*(?:الي|الا|حتي|للايه|لايه|(?:[»«]\s*)+|(?:[><]\s*)+|-+|–|—|~|:|ل|لـ|\.{2,})\s*(?:ايه\s*|الايه\s*|رقم\s*)?(\d{1,3})");
         if (rangeMatch.Success)
         {
             int s = Math.Clamp(int.Parse(rangeMatch.Groups[1].Value, CultureInfo.InvariantCulture), 1, maxV);
@@ -871,7 +973,7 @@ public static class QuranParser
         }
 
         var toEndMatch = Regex.Match(norm,
-            @"(?:من\s*)?(?:ايه\s*|الايه\s*)?(\d{1,3})\s*(?:الي|الا|حتي|ل|لـ|-|~|(?:[»«]\s*)+|(?:[><]\s*)+)\s*(?:اخر|نهايه|اخرها|نهايتها|الاخر|النهايه|اخر السوره|نهايه السوره)");
+            @"(?:من\s*)?(?:ايه\s*|الايه\s*)?(\d{1,3})\s*(?:الي|الا|حتي|ل|لـ|-+|–|—|~|(?:[»«]\s*)+|(?:[><]\s*)+)\s*(?:الي\s*)?(?:اخر|نهايه|اخرها|نهايتها|الاخر|النهايه|اخر السوره|نهايه السوره|اخرالسوره)");
         if (toEndMatch.Success)
         {
             int s = Math.Clamp(int.Parse(toEndMatch.Groups[1].Value, CultureInfo.InvariantCulture), 1, maxV);
@@ -879,14 +981,15 @@ public static class QuranParser
         }
 
         var fromStartMatch = Regex.Match(norm,
-            @"(?:من\s*)?(?:البدايه|بدايه|بدايتها|الاول|اولها|اول|بدايه السوره|اول السوره)\s*(?:الي|الا|حتي|للايه|لايه|ل|لـ|-|~|(?:[»«]\s*)+|(?:[><]\s*)+)\s*(?:ايه\s*|الايه\s*)?(\d{1,3})");
+            @"(?:من\s*)?(?:البدايه|بدايه|بدايتها|الاول|اولها|اول|بدايه السوره|اول السوره)\s*(?:الي|الا|حتي|للايه|لايه|ل|لـ|-+|~|(?:[»«]\s*)+|(?:[><]\s*)+)\s*(?:ايه\s*|الايه\s*)?(\d{1,3})");
         if (fromStartMatch.Success)
         {
             int e = Math.Clamp(int.Parse(fromStartMatch.Groups[1].Value, CultureInfo.InvariantCulture), 1, maxV);
             return ("", 1, e);
         }
 
-        var onlyToMatch = Regex.Match(norm, @"(?:الي|الا|حتي|للايه|لايه|ل|لـ)\s*(?:ايه\s*|الايه\s*)?(\d{1,3})\b");
+        // مثل: "القلم إلى 33" أو "تبارك - 12"
+        var onlyToMatch = Regex.Match(norm, @"(?:الي|الا|حتي|للايه|لايه|ل|لـ|-|–|—)\s*(?:ايه\s*|الايه\s*)?(\d{1,3})\b");
         if (onlyToMatch.Success)
         {
             int e = Math.Clamp(int.Parse(onlyToMatch.Groups[1].Value, CultureInfo.InvariantCulture), 1, maxV);
@@ -981,9 +1084,6 @@ public static class QuranParser
         return (startV, endV, "");
     }
 
-    /// <summary>
-    /// تلخيص عدد السور الإجمالي في المراجعة (يشمل النطاقات المركبة + السور المضافة بـ "+" بتمييز لغوي عربي صحيح).
-    /// </summary>
     public static string SummarizeSurahRangeText(string rawText)
     {
         string cleanRaw = ArabicHelper.StripDecorations(StripTrailingSummaryTag(rawText));
@@ -1028,9 +1128,6 @@ public static class QuranParser
         return "";
     }
 
-    /// <summary>
-    /// استخراج مقاطع الآيات الدقيقة (رقم السورة، من آية، إلى آية) لحساب الآيات الفريدة ومنع مضاعفة التكرار.
-    /// </summary>
     public static List<VerseSegment> ExtractVerseSegments(
         string? rawText, int studentLastSurahIndex = -1, int studentLastVerse = 0)
     {
@@ -1122,9 +1219,6 @@ public static class QuranParser
         return segments;
     }
 
-    /// <summary>
-    /// حساب مجموع الآيات الفريدة المسمّعة خلال فترة دون مضاعفة السور أو الآيات المكررة.
-    /// </summary>
     public static int CalculateUniqueVerseCount(IEnumerable<string?> recitationTexts)
     {
         var seenBySurah = new Dictionary<int, HashSet<int>>();
@@ -1304,7 +1398,7 @@ public static class QuranParser
 }
 
 // ============================================================
-// 3. محلل البطاقات الذكي (تحصين الإملاء + فصل شيخ الحلقة بدقة + تفكيك النصوص)
+// 3. محلل البطاقات الذكي (تحصين الإملاء + فواصل مرنة + فصل شيخ الحلقة)
 // ============================================================
 public static class CardParser
 {
@@ -1336,8 +1430,19 @@ public static class CardParser
         @"(?:^|[،,|]\s*|\s+)(?:اسم\s+)?شيخ\s+الحلق[ةه]\s*[:：\-]?\s*(.+)$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
+    private static readonly Regex FlexibleSeparatorRegex = new(
+        @"(:|\.{2,}|/|؟|،)",
+        RegexOptions.Compiled);
+
     private static string StripAl(string w) =>
         w.StartsWith("ال") && w.Length > 3 ? w.Substring(2) : w;
+
+    public static bool IsExampleTemplateCard(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return false;
+        string norm = ArabicHelper.Normalize(message);
+        return norm.Contains("مثلا الاظهار") || norm.Contains("الصوره الي يقول لها الشيخ");
+    }
 
     public static bool IsReactionNotification(string? message)
     {
@@ -1369,7 +1474,8 @@ public static class CardParser
 
     public static string? DetectCardType(string? message)
     {
-        if (string.IsNullOrWhiteSpace(message) || IsReactionNotification(message)) return null;
+        if (string.IsNullOrWhiteSpace(message) || IsReactionNotification(message) || IsExampleTemplateCard(message))
+            return null;
 
         int nonEmptyLines = message.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
             .Count(l => !string.IsNullOrWhiteSpace(l));
@@ -1404,7 +1510,8 @@ public static class CardParser
         string[] footerPhrases = {
             "كتب الله اجره", "جزاه عنا", "رزقه الله", "الاخلاص والقبول",
             "بارك الله في", "جزاكم الله", "وفقكم الله", "حفظه الله",
-            "اللهم بارك", "تقبل الله", "في ميزان حسنات", "والله ولي التوفيق"
+            "اللهم بارك", "تقبل الله", "في ميزان حسنات", "والله ولي التوفيق",
+            "وزوجه الله"
         };
         return footerPhrases.Any(p => norm.Contains(p));
     }
@@ -1414,14 +1521,13 @@ public static class CardParser
         var words = cleanLine.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
         if (words.Length <= wordCount) return "";
         string rest = string.Join(" ", words[wordCount..]);
-        return Regex.Replace(rest, @"^[\s:\-–—\/]+", "").Trim();
+        return Regex.Replace(rest, @"^[\s:\-–—\/\.؟،]+", "").Trim();
     }
 
     public static Dictionary<string, string> ParseMessage(string message, List<string> dynamicFields, bool allowFuzzyHeaders = false)
     {
         var result = new Dictionary<string, string>();
 
-        // ضمان وجود الحقول الأساسية في قائمة التعرف حتى لا يلتصق "شيخ الحلقة" بما قبله
         var combinedFields = new List<string>(dynamicFields);
         var existingNorms = new HashSet<string>(dynamicFields.Select(ArabicHelper.Normalize));
         foreach (var cf in CoreCanonicalFields)
@@ -1450,7 +1556,6 @@ public static class CardParser
         }
         colonLookup = colonLookup.OrderByDescending(x => x.NormAlias.Length).ToList();
 
-        // تفكيك الحالات التي تلتصق فيها "شيخ الحلقة:" بنهاية سطر سابق مثل التجويد
         var rawLines = new List<string>();
         foreach (var ln in message.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
         {
@@ -1473,7 +1578,7 @@ public static class CardParser
             {
                 string nCheck = ArabicHelper.Normalize(rawLine);
                 if (nCheck.Contains("كتب الله") || nCheck.Contains("رزقه الله") || nCheck.Contains("جزاه") ||
-                    rawLine.Contains("═") || rawLine.Contains("┈"))
+                    nCheck.Contains("وزوجه الله") || rawLine.Contains("═") || rawLine.Contains("┈"))
                     currentField = null;
                 continue;
             }
@@ -1484,38 +1589,39 @@ public static class CardParser
             string? matchedFieldName = null;
             string extractedValue = "";
 
-            int colonIdx = cleanLine.IndexOf(':');
-            string beforeColonNorm = (colonIdx > 0 && colonIdx <= 40)
-                ? ArabicHelper.Normalize(cleanLine.Substring(0, colonIdx))
-                : "";
-
-            if (!string.IsNullOrEmpty(beforeColonNorm))
+            // البحث عن فاصل مرن (: أو .. أو / أو ؟ أو ،) ضمن أول 35 حرفاً
+            var sepMatch = FlexibleSeparatorRegex.Match(cleanLine);
+            if (sepMatch.Success && sepMatch.Index > 0 && sepMatch.Index <= 35)
             {
-                string beforeColonNoAl = StripAl(beforeColonNorm);
-
-                foreach (var item in colonLookup)
+                string beforeSepNorm = ArabicHelper.Normalize(cleanLine.Substring(0, sepMatch.Index));
+                if (!string.IsNullOrEmpty(beforeSepNorm))
                 {
-                    if (beforeColonNorm == item.NormAlias ||
-                        beforeColonNoAl == item.NormAlias ||
-                        beforeColonNorm.EndsWith(" " + item.NormAlias))
-                    {
-                        matchedFieldName = item.Original;
-                        extractedValue = cleanLine.Substring(colonIdx + 1).Trim();
-                        break;
-                    }
-                }
+                    string beforeSepNoAl = StripAl(beforeSepNorm);
 
-                if (matchedFieldName == null && allowFuzzyHeaders && beforeColonNorm.Length >= 4 && beforeColonNorm.Length <= 25)
-                {
-                    foreach (var pf in primaryFields)
+                    foreach (var item in colonLookup)
                     {
-                        if (pf.Norm.Length >= 4 &&
-                            (ArabicHelper.Levenshtein(beforeColonNorm, pf.Norm) <= 1 ||
-                             ArabicHelper.Levenshtein(beforeColonNoAl, pf.NoAl) <= 1))
+                        if (beforeSepNorm == item.NormAlias ||
+                            beforeSepNoAl == item.NormAlias ||
+                            beforeSepNorm.EndsWith(" " + item.NormAlias))
                         {
-                            matchedFieldName = pf.Original;
-                            extractedValue = cleanLine.Substring(colonIdx + 1).Trim();
+                            matchedFieldName = item.Original;
+                            extractedValue = cleanLine.Substring(sepMatch.Index + sepMatch.Length).Trim();
                             break;
+                        }
+                    }
+
+                    if (matchedFieldName == null && allowFuzzyHeaders && beforeSepNorm.Length >= 4 && beforeSepNorm.Length <= 25)
+                    {
+                        foreach (var pf in primaryFields)
+                        {
+                            if (pf.Norm.Length >= 4 &&
+                                (ArabicHelper.Levenshtein(beforeSepNorm, pf.Norm) <= 1 ||
+                                 ArabicHelper.Levenshtein(beforeSepNoAl, pf.NoAl) <= 1))
+                            {
+                                matchedFieldName = pf.Original;
+                                extractedValue = cleanLine.Substring(sepMatch.Index + sepMatch.Length).Trim();
+                                break;
+                            }
                         }
                     }
                 }
@@ -1534,6 +1640,15 @@ public static class CardParser
 
                     bool exactLeading = leadingNorm == pf.Norm ||
                                         (fieldWords.Length == 1 && leadingNoAl == pf.NoAl && pf.NoAl.Length >= 4);
+
+                    // معالجة الالتصاق المباشر مثل "المراجعة الفرديةتم" أو "التاريخ2026/2/4"
+                    if (!exactLeading && normLine.StartsWith(pf.Norm) && normLine.Length > pf.Norm.Length)
+                    {
+                        matchedFieldName = pf.Original;
+                        int idxEnd = Math.Min(cleanLine.Length, pf.Original.Length);
+                        extractedValue = Regex.Replace(cleanLine.Substring(idxEnd), @"^[\s:\-–—\/\.؟،]+", "").Trim();
+                        break;
+                    }
 
                     bool fuzzyShortHeader = !exactLeading &&
                                             allowFuzzyHeaders &&
@@ -1570,7 +1685,6 @@ public static class CardParser
             }
         }
 
-        // تنظيف نهائي يمنع بقاء عبارة "شيخ الحلقة: ..." داخل التجويد أو التلقين أو غيرهما
         string[] nonSheikhFields = { "التجويد", "التلقين", "التسميع", "المراجعة الفردية", "المراجعة الجماعية" };
         foreach (var nf in nonSheikhFields)
         {
@@ -1613,7 +1727,7 @@ public static class CardParser
     {
         string text = sb.ToString();
         string norm = ArabicHelper.Normalize(text);
-        return (text.Contains(':') || text.Contains('：')) &&
+        return (text.Contains(':') || text.Contains('：') || norm.Contains("الاسم")) &&
                (norm.Contains("الاسم") || norm.Contains("اسم الطالب") ||
                 norm.Contains("التسميع") || norm.Contains("السبب") || norm.Contains("التاريخ"));
     }
