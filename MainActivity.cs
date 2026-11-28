@@ -2197,7 +2197,7 @@ public class MainActivity : Activity
             list.Add((st, p, ex, ab, rate, uniqueV, firstTasmee, lastTasmee));
         }
         return (dates, list);
-
+}
 
     private void PreviewRangeReport()
     {
