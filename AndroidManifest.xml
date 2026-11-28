@@ -8,6 +8,9 @@
 
   <application android:allowBackup="true"
                android:label="محضر الحلقة المتكامل"
+               android:icon="@drawable/appicon"
+               android:roundIcon="@drawable/appicon"
                android:supportsRtl="true"
                android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+
 </manifest>
