@@ -764,6 +764,14 @@ public static class IndividualStudentReportBuilder
     {
         var offDays = AppDatabase.GetOffDays(prefs);
         var activeDates = db.GetActiveDatesInRange(startIso, endIso, offDays, prefs);
+                bool countFromFirst = prefs?.GetBoolean("CountAbsenceFromFirstAttendance", false) ?? false;
+        if (countFromFirst)
+        {
+            string firstDate = db.GetStudentFirstAttendanceDate(st);
+            if (!string.IsNullOrEmpty(firstDate))
+                activeDates = activeDates.Where(d => string.CompareOrdinal(d, firstDate) >= 0).ToList();
+        }
+
         var records = db.GetStudentAttendanceInRange(st, startIso, endIso)
             .OrderBy(r => r.RecordDate)
             .ToList();
