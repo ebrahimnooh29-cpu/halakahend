@@ -1036,8 +1036,9 @@ public static class QuranParser
             return (pretty, 0, 0);
         }
 
-        var descMatch = Regex.Match(norm,
-            @"(نصف|ربع|ثمن|\d*\s*(?:وجهين|وجه|اوجه|صفحتين|صفحه|صفحات|اسطر|سطر|ايات|ايه|اجزاء|جزء|حزب))");
+                var descMatch = Regex.Match(norm,
+            @"(نصف|ربع|ثمن|\d+\s*(?:ايات|ايه)|\d*\s*(?:وجهين|وجه|اوجه|صفحتين|صفحه|صفحات|اسطر|سطر|اجزاء|جزء|حزب))");
+
         if (descMatch.Success)
         {
             string desc = descMatch.Groups[1].Value.Trim();
