@@ -1663,6 +1663,33 @@ public (bool Success, string Summary) MergeExternalDatabaseBytes(byte[] extData)
         }
         return list;
     }
+        public string GetStudentFirstAttendanceDate(StudentRecord student)
+    {
+        string targetKey = student.StudentKey;
+        using var c = ReadableDatabase!.RawQuery(
+            "SELECT MIN(RecordDate) FROM Attendance WHERE StudentKey = ?",
+            new[] { targetKey });
+        if (c != null && c.MoveToFirst() && !c.IsNull(0))
+            return c.GetString(0) ?? "";
+        return "";
+    }
+
+    public Dictionary<string, string> GetAllStudentsFirstAttendanceDates()
+    {
+        var map = new Dictionary<string, string>();
+        using var c = ReadableDatabase!.RawQuery(
+            "SELECT StudentKey, MIN(RecordDate) FROM Attendance GROUP BY StudentKey",
+            null);
+        while (c != null && c.MoveToNext())
+        {
+            string key = c.GetString(0) ?? "";
+            string minDate = c.IsNull(1) ? "" : (c.GetString(1) ?? "");
+            if (!string.IsNullOrEmpty(key) && !string.IsNullOrEmpty(minDate))
+                map[key] = minDate;
+        }
+        return map;
+    }
+
 
     public List<string> GetActiveDatesInRange(string startDate, string endDate, HashSet<int>? offDays = null, ISharedPreferences? prefs = null)
     {
