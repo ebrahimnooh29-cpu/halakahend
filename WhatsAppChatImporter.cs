@@ -1,10 +1,8 @@
 #pragma warning disable CS0618, CA1416, CA1422
 
 using Android.Content;
-using Android.Provider;
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -54,17 +52,31 @@ public static class WhatsAppChatImporter
         "انضمت للمجموعة",
         "غادر المجموعة",
         "غادرت المجموعة",
+        "أنشأ مجموعة",
+        "انشا مجموعة",
+        "أضافك",
         "أضاف ",
         "اضاف ",
+        "تمت إضافة",
         "أزال ",
         "ازال ",
+        "ثبّتت جهة الاتصال",
+        "ثبتت جهة الاتصال",
+        "غيّر أيقونة",
+        "غير أيقونة",
         "غير رمز المجموعة",
         "غير اسم المجموعة",
+        "غيّر وصف المجموعة",
+        "غير وصف المجموعة",
         "غير الوصف",
         "تم حذف هذه الرسالة",
         "هذه الرسالة تم حذفها",
+        "لقد حذفت أنت هذه الرسالة",
+        "لقد حذفت انت هذه الرسالة",
+        "تم استبعاد الوسائط",
         "لم يتم تضمين الوسائط",
         "الوسائط غير مدرجة",
+        "الملف مرفق",
         "مكالمة صوتية فائتة",
         "مكالمة فيديو فائتة",
         "messages and calls are end-to-end encrypted",
@@ -74,7 +86,8 @@ public static class WhatsAppChatImporter
         "changed the subject",
         "changed this group's icon",
         "media omitted",
-        "this message was deleted"
+        "this message was deleted",
+        "you deleted this message"
     };
 
     public static bool IsWhatsAppChatText(string? rawText)
@@ -125,13 +138,12 @@ public static class WhatsAppChatImporter
                 {
                     foundAnyHeader = true;
                     string sender = mMsg.Groups[4].Value.Trim();
-                    string firstLineBody = mMsg.Groups[5].Value;
+                    string firstLineBody = StripEditedTag(mMsg.Groups[5].Value);
 
                     if (IsSystemEventSender(sender) || IsSystemNoiseText(firstLineBody))
                     {
                         analysis.FilteredSystemMessages++;
-                        if (chunks.Count > 0 && IsSystemNoiseText(firstLineBody))
-                            continue;
+                        continue;
                     }
 
                     DateTime? ts = CardParser.ParseWhatsAppHeaderTimestamp(
@@ -155,12 +167,13 @@ public static class WhatsAppChatImporter
 
                 if (foundAnyHeader && chunks.Count > 0)
                 {
-                    if (IsSystemNoiseText(rawLine) || CardParser.IsReactionNotification(rawLine))
+                    string cleanedBodyLine = StripEditedTag(rawLine);
+                    if (IsSystemNoiseText(cleanedBodyLine) || CardParser.IsReactionNotification(cleanedBodyLine))
                     {
                         analysis.FilteredSystemMessages++;
                         continue;
                     }
-                    chunks[^1].Body.AppendLine(rawLine);
+                    chunks[^1].Body.AppendLine(cleanedBodyLine);
                 }
             }
         }
@@ -171,10 +184,9 @@ public static class WhatsAppChatImporter
         {
             foreach (var ch in chunks)
             {
-                string body = ch.Body.ToString().Trim();
+                string body = StripEditedTag(ch.Body.ToString()).Trim();
                 if (string.IsNullOrWhiteSpace(body)) continue;
 
-                // في حال لصق عدة بطاقات داخل رسالة واحدة من المحادثة
                 var subCards = CardParser.SplitMultipleMessages(body);
                 if (subCards.Count > 1)
                 {
@@ -365,6 +377,14 @@ public static class WhatsAppChatImporter
         return (addedSt, saved, failed, sb.ToString().TrimEnd());
     }
 
+    private static string StripEditedTag(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        return text
+            .Replace("<تم تعديل هذه الرسالة>", "")
+            .Replace("<This message was edited>", "");
+    }
+
     private static bool IsSystemEventSender(string sender)
     {
         if (string.IsNullOrWhiteSpace(sender)) return false;
@@ -385,6 +405,7 @@ public static class WhatsAppChatImporter
         return input
             .Replace("\u200E", "").Replace("\u200F", "").Replace("\u200B", "").Replace("\uFEFF", "")
             .Replace("\u202A", "").Replace("\u202B", "").Replace("\u202C", "")
+            .Replace("\u202D", "").Replace("\u202E", "")
             .Replace("\u2066", "").Replace("\u2067", "").Replace("\u2068", "").Replace("\u2069", "")
             .Replace('٠', '0').Replace('١', '1').Replace('٢', '2').Replace('٣', '3').Replace('٤', '4')
             .Replace('٥', '5').Replace('٦', '6').Replace('٧', '7').Replace('٨', '8').Replace('٩', '9')
