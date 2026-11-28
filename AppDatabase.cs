@@ -931,9 +931,6 @@ public class AppDatabase : SQLiteOpenHelper
         return 0;
     }
 
-    /// <summary>
-    /// حساب مجموع الآيات الفريدة لسجلات الطالب (يمنع مضاعفة السور المكررة في أيام متتالية).
-    /// </summary>
     public static int ComputeUniqueVersesForRecords(IEnumerable<AttendanceRecord> records)
     {
         var tasmeeTexts = records
@@ -1170,8 +1167,21 @@ public class AppDatabase : SQLiteOpenHelper
                 return ("", "", "", "", new());
             }
 
-            var fDay1 = new Dictionary<string, string>(extracted) { ["اليوم"] = multiDays[0], ["التاريخ"] = "", ["التسميع"] = splitTas.Part1 };
-            var fDay2 = new Dictionary<string, string>(extracted) { ["اليوم"] = multiDays[1], ["التاريخ"] = "", ["التسميع"] = splitTas.Part2 };
+            extracted.TryGetValue("التاريخ", out string? rawDatePair);
+            var datePair = ArabicHelper.TryExtractTwoDatesFromRaw(rawDatePair);
+
+            var fDay1 = new Dictionary<string, string>(extracted)
+            {
+                ["اليوم"] = multiDays[0],
+                ["التاريخ"] = datePair.FoundPair ? datePair.Date1Raw : "",
+                ["التسميع"] = splitTas.Part1
+            };
+            var fDay2 = new Dictionary<string, string>(extracted)
+            {
+                ["اليوم"] = multiDays[1],
+                ["التاريخ"] = datePair.FoundPair ? datePair.Date2Raw : "",
+                ["التسميع"] = splitTas.Part2
+            };
 
             RecordSingleDayCard(ctx, prefs, studentId, studentKey, phoneValue, displayName, status, fDay1, tsAnchor, formatStyle, bypassReviewQueue, forcedStatus, rawSender, messageText, isFromChatExport);
             return RecordSingleDayCard(ctx, prefs, studentId, studentKey, phoneValue, displayName, status, fDay2, tsAnchor, formatStyle, bypassReviewQueue, forcedStatus, rawSender, messageText, isFromChatExport);
