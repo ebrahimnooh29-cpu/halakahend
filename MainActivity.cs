@@ -2253,7 +2253,7 @@ public class MainActivity : Activity
             byte[] bytes = ExcelXlsxExporter.BuildWorkbook(sheets);
             string fileName = $"Halaqa_Monthly_{start}_to_{end}.xlsx";
             var (uri, path) = FileExportHelper.SaveToDownloads(this, fileName, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", bytes);
-            ShowToast($"✅ تم حفظ التقرير الشهري Excel:\n{path}", ToastLength.Long);
+            ShowToast($" تم ححفظ التقرير الشهري Excel:\n{path}", ToastLength.Long);
             if (!doText && !doPdf) FileExportHelper.ShareFile(this, uri, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "مشاركة التقرير الشهري");
         }
 
@@ -2471,7 +2471,7 @@ public class MainActivity : Activity
 
         var tvDev = new TextView(this)
         {
-            Text = "تطوير: ياسر عثمان\nالبريد:yaseerahmeedyosr314@gmail.com",
+            Text = "\nالبريد: yaseerahmeedyosr314@gmail.com تطوير: ياسر عثمان",
             TextSize = 11,
             Gravity = GravityFlags.Center
         };
@@ -2981,3 +2981,65 @@ public class MainActivity : Activity
     {
         var tv = new TextView(this) { Text = text, TextSize = 15 };
         tv.SetTextColor(Color.ParseColor(ColAccentTitle));
+        tv.SetTypeface(null, TypefaceStyle.Bold);
+        tv.SetPadding(0, 0, 0, Dp(8));
+        return tv;
+    }
+
+    private EditText MakeEditText(string hint, string text = "", InputTypes inputType = InputTypes.ClassText)
+    {
+        var edt = new EditText(this) { Hint = hint, Text = text, InputType = inputType };
+        edt.SetTextColor(Color.ParseColor(ColText));
+        edt.SetHintTextColor(Color.ParseColor(ColInputHint));
+        edt.SetPadding(Dp(12), Dp(10), Dp(12), Dp(10));
+        var bg = new GradientDrawable();
+        bg.SetCornerRadius(Dp(8));
+        bg.SetColor(Color.ParseColor(ColInputBg));
+        bg.SetStroke(1, Color.ParseColor(ColCardBorder));
+        edt.Background = bg;
+        edt.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { TopMargin = Dp(6) };
+        return edt;
+    }
+
+    private Switch MakeSwitch(string label, bool isChecked)
+    {
+        var sw = new Switch(this) { Text = label, Checked = isChecked };
+        sw.SetTextColor(Color.ParseColor(ColText));
+        sw.SetPadding(0, Dp(6), 0, Dp(6));
+        return sw;
+    }
+
+    private Button MakeActionBtn(string text, string hexColor)
+    {
+        var btn = new Button(this) { Text = text, TextSize = 14 };
+        btn.SetAllCaps(false);
+        btn.SetTextColor(Color.White);
+        var bg = new GradientDrawable();
+        bg.SetCornerRadius(Dp(8));
+        bg.SetColor(Color.ParseColor(hexColor));
+        btn.Background = bg;
+        btn.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { TopMargin = Dp(8) };
+        return btn;
+    }
+
+    private Button MakeSmallBtn(string text, string bgHex, string txtHex)
+    {
+        var btn = new Button(this) { Text = text, TextSize = 12 };
+        btn.SetAllCaps(false);
+        btn.SetTextColor(Color.ParseColor(txtHex));
+        var bg = new GradientDrawable();
+        bg.SetCornerRadius(Dp(8));
+        bg.SetColor(Color.ParseColor(bgHex));
+        btn.Background = bg;
+        btn.SetPadding(Dp(10), Dp(6), Dp(10), Dp(6));
+        btn.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent) { TopMargin = Dp(6) };
+        return btn;
+    }
+
+    private void ShowDatePicker(string initialIso, Action<string> onPicked)
+    {
+        if (!DateTime.TryParseExact(initialIso, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime dt))
+            dt = DateTime.Now;
+        new DatePickerDialog(this, (s, args) => onPicked($"{args.Year:D4}-{args.Month + 1:D2}-{args.DayOfMonth:D2}"), dt.Year, dt.Month - 1, dt.Day).Show();
+    }
+}
