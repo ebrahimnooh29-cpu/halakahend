@@ -24,6 +24,8 @@ namespace HalaqaAttendance;
 [IntentFilter(new[] { Intent.ActionSend }, Categories = new[] { Intent.CategoryDefault }, DataMimeType = "text/plain")]
 public class MainActivity : Activity
 {
+    private const int RequestPickMergeDb = 2099;
+
     private const int ReqContactsImportCode = 101;
     private const int ReqContactsAutoLinkCode = 102;
     private const int ReqImportFileCode = 103;
@@ -328,6 +330,41 @@ public class MainActivity : Activity
 
             ProcessSelectedImportFile(fileUri);
         }
+        else if (requestCode == RequestPickMergeDb && resultCode == Result.Ok && data?.Data != null)
+{
+    try
+    {
+        using var stream = ContentResolver?.OpenInputStream(data.Data);
+        if (stream == null)
+        {
+            Toast.MakeText(this, "تعذر قراءة الملف المختار", ToastLength.Short)?.Show();
+            return;
+        }
+
+        using var ms = new MemoryStream();
+        stream.CopyTo(ms);
+        var (ok, summary) = _db.MergeExternalDatabaseBytes(ms.ToArray());
+
+        if (ok)
+        {
+            RefreshCurrentTab();
+            new AlertDialog.Builder(this)
+                .SetTitle("نتيجة الدمج")
+                .SetMessage(summary)
+                .SetPositiveButton("حسناً", (d, w) => { })
+                .Show();
+        }
+        else
+        {
+            Toast.MakeText(this, summary, ToastLength.Long)?.Show();
+        }
+    }
+    catch (Exception ex)
+    {
+        Toast.MakeText(this, $"خطأ: {ex.Message}", ToastLength.Long)?.Show();
+    }
+}
+
     }
 
     private void ProcessSelectedImportFile(Android.Net.Uri fileUri)
@@ -2418,6 +2455,15 @@ public class MainActivity : Activity
 
         var btnRestoreDb = MakeActionBtn("📥 استعادة نسخة احتياطية (.db أو .xlsx)", "#2E7D32");
         btnRestoreDb.Click += (s, e) => LaunchFileImportPicker();
+	    var btnMergeDb = MakeActionBtn("🔀 دمج قاعدة بيانات خارجية (.db)", "#0F766E");
+btnMergeDb.Click += (s, e) =>
+{
+    var intent = new Intent(Intent.ActionGetContent);
+    intent.SetType("*/*");
+    intent.AddCategory(Intent.CategoryOpenable);
+    StartActivityForResult(Intent.CreateChooser(intent, "اختر ملف قاعدة البيانات (.db)"), RequestPickMergeDb);
+};
+// أضفه إلى بطاقة الإعدادات/البيانات المناسبة في BuildSettingsTab
 
         var btnClearDay = MakeActionBtn("🗑️ مسح سجلات اليوم المحدد في الكشف", "#C62828");
         btnClearDay.Click += (s, e) =>
