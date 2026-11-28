@@ -2150,16 +2150,23 @@ public class MainActivity : Activity
         var students = _db.GetAllStudents();
         var dates = _db.GetActiveDatesInRange(start, end, offDays, _prefs);
         var byDay = dates.ToDictionary(d => d, d => _db.GetAttendanceByDate(d));
+        bool countFromFirst = _prefs.GetBoolean("CountAbsenceFromFirstAttendance", false);
+        var firstDatesMap = countFromFirst ? _db.GetAllStudentsFirstAttendanceDates() : new Dictionary<string, string>();
         var list = new List<(StudentRecord, int, int, int, int, int, string, string)>();
 
         foreach (var st in students)
         {
+            firstDatesMap.TryGetValue(st.StudentKey, out var stFirstDate);
+            var stDates = (countFromFirst && !string.IsNullOrEmpty(stFirstDate))
+                ? dates.Where(d => string.CompareOrdinal(d, stFirstDate) >= 0).ToList()
+                : dates;
+
             int p = 0, ex = 0;
             string firstTasmee = "";
             string lastTasmee = "";
             var studentDayRecords = new List<AttendanceRecord>();
 
-            foreach (var d in dates)
+            foreach (var d in stDates)
             {
                 if (byDay[d].TryGetValue(st.StudentKey, out var rec))
                 {
@@ -2185,12 +2192,12 @@ public class MainActivity : Activity
             if (string.IsNullOrEmpty(lastTasmee)) lastTasmee = "-";
 
             int uniqueV = AppDatabase.ComputeUniqueVersesForRecords(studentDayRecords);
-            int ab = Math.Max(0, dates.Count - (p + ex));
-            int rate = dates.Count > 0 ? (int)Math.Round(p * 100.0 / dates.Count) : 0;
+            int ab = Math.Max(0, stDates.Count - (p + ex));
+            int rate = stDates.Count > 0 ? (int)Math.Round(p * 100.0 / stDates.Count) : 0;
             list.Add((st, p, ex, ab, rate, uniqueV, firstTasmee, lastTasmee));
         }
         return (dates, list);
-    }
+
 
     private void PreviewRangeReport()
     {
@@ -2378,6 +2385,16 @@ public class MainActivity : Activity
                 .Show();
         };
         appearanceCard.AddView(_btnFormatStyle);
+                var swFromFirst = MakeSwitch(
+            "بدء احتساب الغياب من أول حضور للطالب",
+            _prefs.GetBoolean("CountAbsenceFromFirstAttendance", false));
+        swFromFirst.CheckedChange += (s, e) =>
+        {
+            _prefs.Edit()?.PutBoolean("CountAbsenceFromFirstAttendance", e.IsChecked)?.Apply();
+            ShowToast(e.IsChecked ? "سيُحتسب الغياب من أول حضور لكل طالب" : "سيُحتسب الغياب من بداية الفترة للجميع");
+        };
+        appearanceCard.AddView(swFromFirst);
+
         container.AddView(appearanceCard);
 
         var permCard = MakeCard();
