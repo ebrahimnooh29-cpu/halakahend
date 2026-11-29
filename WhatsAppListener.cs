@@ -175,6 +175,7 @@ public class WhatsAppListener : NotificationListenerService
                         mSender = person?.Name?.ToString() ?? "";
                     }
                     if (string.IsNullOrWhiteSpace(mSender)) mSender = ExtractSenderFromTitle(title);
+                    (mSender, mText) = ResolveGroupInlineSender(mSender, mText, convTitle, targetGroup);
 
                     if (IsDuplicateNotification(mSender, mText, msgMs > 0 ? msgMs : sbn.PostTime))
                     {
@@ -201,6 +202,7 @@ public class WhatsAppListener : NotificationListenerService
         if (!processedFromBundle && !CardParser.IsReactionNotification(bigText) && !IsSystemSummaryNoise(bigText))
         {
             string sender = ExtractSenderFromTitle(title);
+            (sender, bigText) = ResolveGroupInlineSender(sender, bigText, convTitle, targetGroup);
 
             if (IsDuplicateNotification(sender, bigText, sbn.PostTime))
                 return;
@@ -234,9 +236,10 @@ public class WhatsAppListener : NotificationListenerService
                     foreach (var ln in textLines)
                     {
                         string lText = ln?.ToString() ?? "";
-                        if (CardParser.DetectCardType(lText) != null)
+                        var (lineSender, cleanLineText) = ResolveGroupInlineSender(sender, lText, convTitle, targetGroup);
+                        if (CardParser.DetectCardType(cleanLineText) != null)
                         {
-                            var res = db.ProcessAndRecordCard(this, sender, lText, postTime);
+                            var res = db.ProcessAndRecordCard(this, lineSender, cleanLineText, postTime);
                             RecordHeartbeat(prefs, res.StudentName);
                             TryAutoReplyForRecitationError(sbn, prefs, res.StudentName, res.Status, res.ProcessedFields);
                             capturedFromLines = true;
@@ -249,6 +252,36 @@ public class WhatsAppListener : NotificationListenerService
                 }
             }
         }
+    }
+
+    private static (string Sender, string CleanText) ResolveGroupInlineSender(
+        string sender, string text, string convTitle, string targetGroup)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return (sender, text);
+
+        string normSender = ArabicHelper.Normalize(sender);
+        bool senderLooksLikeGroup =
+            string.IsNullOrWhiteSpace(normSender) ||
+            AppDatabase.IsGroupTitleAsName(sender) ||
+            (!string.IsNullOrWhiteSpace(convTitle) && normSender == ArabicHelper.Normalize(convTitle)) ||
+            (!string.IsNullOrWhiteSpace(targetGroup) && normSender.Contains(ArabicHelper.Normalize(targetGroup)));
+
+        if (!senderLooksLikeGroup) return (sender, text);
+
+        var m = Regex.Match(text, @"^\s*([^:\r\n]{2,55})\s*[:：]\s*(.+)$", RegexOptions.Singleline);
+        if (!m.Success) return (sender, text);
+
+        string prefix = m.Groups[1].Value.Trim();
+        string normPrefix = ArabicHelper.Normalize(prefix);
+
+        string[] fieldPrefixes = {
+            "الاسم", "اسم الطالب", "اليوم", "التاريخ", "التسميع",
+            "التلقين", "التجويد", "السبب", "المراجعه", "شيخ الحلقه"
+        };
+        if (fieldPrefixes.Any(fp => normPrefix == fp || normPrefix.StartsWith(fp + " ")))
+            return (sender, text);
+
+        return (prefix, m.Groups[2].Value.TrimStart());
     }
 
     private static void RecordHeartbeat(ISharedPreferences? prefs, string studentName)
