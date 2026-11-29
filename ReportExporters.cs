@@ -154,21 +154,23 @@ public static class ExcelImporter
 
             int idxName = FindCol(normHeaders, "اسم الطالب", "الاسم", "الطالب", "name");
             int idxPhone = FindCol(normHeaders, "رقم الهاتف", "الهاتف", "الجوال", "الرقم", "phone");
+            int idxAddedDate = FindCol(normHeaders, "تاريخ الاضافه", "تاريخ الانضمام", "تاريخ التسجيل", "addeddate", "added date");
+            int idxAliases = FindCol(normHeaders, "الاسماء البديله", "اسماء بديله", "aliases");
             int idxStatus = FindCol(normHeaders, "الحاله", "status");
             int idxDate = FindCol(normHeaders, "التاريخ الميلادي", "التاريخ", "date");
+            if (idxDate == idxAddedDate) idxDate = -1;
             int idxTime = FindCol(normHeaders, "الوقت", "وقت الارسال", "time");
 
             if (idxName == -1) return (0, 0, "لم يتم العثور على عمود (اسم الطالب) أو (الاسم) في الملف.");
 
             var prefs = ctx.GetSharedPreferences("HalaqaPrefs", FileCreationMode.Private);
-            bool overrideSheikh = prefs?.GetBoolean("OverrideSheikh", false) ?? false;
-            string fixedSheikh = prefs?.GetString("FixedSheikhName", "")?.Trim() ?? "";
             int formatStyle = AppDatabase.GetRecitationFormatStyle(prefs);
             int printMode = AppDatabase.GetRecitationPrintMode(prefs);
             string customTemplate = AppDatabase.GetRecitationCustomTemplate(prefs);
             var formattedFields = AppDatabase.GetFormattedQuranFields(prefs);
+            var quranFields = AppDatabase.GetQuranFields(prefs);
 
-            int stCount = 0, recCount = 0;
+            int stCount = 0, recCount = 0, addedDatesUpdated = 0;
 
             var wDb = db.WritableDatabase!;
             wDb.BeginTransaction();
@@ -183,6 +185,32 @@ public static class ExcelImporter
 
                     string phone = (idxPhone >= 0 && idxPhone < row.Count) ? ArabicHelper.CleanPhone(row[idxPhone]) : "";
                     if (db.AddStudent(phone, name)) stCount++;
+
+                    var matchedStudent = db.FindMatchingStudent(ctx, phone, name, allowContactLookup: false);
+
+                    if (matchedStudent != null && idxAddedDate >= 0 && idxAddedDate < row.Count)
+                    {
+                        string rawAdd = (row[idxAddedDate] ?? "").Trim();
+                        if (!string.IsNullOrWhiteSpace(rawAdd) && rawAdd != "-")
+                        {
+                            var parsedDt = ArabicHelper.TryParseRawDate(rawAdd, DateTime.Now);
+                            if (parsedDt.HasValue)
+                            {
+                                db.UpdateStudentAddedDate(matchedStudent.Id, parsedDt.Value.ToString("yyyy-MM-dd"));
+                                addedDatesUpdated++;
+                            }
+                        }
+                    }
+
+                    if (matchedStudent != null && idxAliases >= 0 && idxAliases < row.Count)
+                    {
+                        string rawAliases = (row[idxAliases] ?? "").Trim();
+                        if (!string.IsNullOrWhiteSpace(rawAliases) && rawAliases != "-")
+                        {
+                            foreach (var al in rawAliases.Split(new[] { '|', '،', ',' }, StringSplitOptions.RemoveEmptyEntries))
+                                db.AddStudentAlias(matchedStudent.Id, al.Trim());
+                        }
+                    }
 
                     if (idxStatus >= 0)
                     {
@@ -201,12 +229,12 @@ public static class ExcelImporter
 
                         for (int c = 0; c < headers.Count && c < row.Count; c++)
                         {
-                            if (c == idxName || c == idxPhone || c == idxStatus || c == idxDate || c == idxTime) continue;
+                            if (c == idxName || c == idxPhone || c == idxAddedDate || c == idxAliases || c == idxStatus || c == idxDate || c == idxTime) continue;
                             string h = headers[c];
                             string val = ArabicHelper.StripDecorations(row[c]);
                             if (string.IsNullOrWhiteSpace(val) || val == "-" || val == "لم يُحدد") val = "";
 
-                            if (h == "التسميع" || h == "التلقين" || h == "المراجعة الفردية" || h == "المراجعة الجماعية")
+                            if (quranFields.Contains(h))
                             {
                                 if (!string.IsNullOrEmpty(val))
                                 {
@@ -219,12 +247,10 @@ public static class ExcelImporter
                             fields[h] = val;
                         }
 
-                        if (overrideSheikh && !string.IsNullOrWhiteSpace(fixedSheikh))
-                            fields["شيخ الحلقة"] = fixedSheikh;
+                        AppDatabase.ApplyFixedFieldValues(prefs, fields, status);
 
                         if (status == "حاضر") fields["السبب"] = "";
 
-                        var matchedStudent = db.FindMatchingStudent(ctx, phone, name, allowContactLookup: false);
                         string finalName = matchedStudent != null ? matchedStudent.Name : name;
                         string usePhone = matchedStudent != null && !string.IsNullOrEmpty(matchedStudent.Phone) ? matchedStudent.Phone : phone;
                         string key = AppDatabase.MakeStudentKey(usePhone, finalName);
@@ -245,7 +271,8 @@ public static class ExcelImporter
             foreach (var st in db.GetAllStudents())
                 db.RecalculateStudentProgress(st.StudentKey, st.Name);
 
-            return (stCount, recCount, $"✅ تم الاستيراد بنجاح:\n• طلاب تمت إضافتهم/تحديثهم: {stCount}\n• سجلات حضور وإنجاز مستوردة: {recCount}");
+            string addNote = addedDatesUpdated > 0 ? $"\n• تواريخ إضافة محدّثة: {addedDatesUpdated}" : "";
+            return (stCount, recCount, $"✅ تم الاستيراد بنجاح:\n• طلاب تمت إضافتهم/تحديثهم: {stCount}{addNote}\n• سجلات حضور وإنجاز مستوردة: {recCount}");
         }
         catch (Exception ex)
         {
