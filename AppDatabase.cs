@@ -77,11 +77,25 @@ public class UnregisteredCandidate
     public int CardCount { get; set; } = 1;
 }
 
+public class FixedFieldConfig
+{
+    public string Value { get; set; } = "";
+    public bool OverrideStudent { get; set; } = false;
+}
+
+public class DuplicateStudentGroup
+{
+    public StudentRecord SuggestedPrimary { get; set; } = null!;
+    public List<StudentRecord> Members { get; set; } = new();
+    public string MatchReason { get; set; } = "";
+}
+
 public class AppDatabase : SQLiteOpenHelper
 {
     private const string DbName = "HalaqaDB.db";
-    private const int DbVersion = 8;
+    private const int DbVersion = 9;
     public const string WarningFieldKey = "_Warning";
+    public const string AutoReplyWarningFieldKey = "_AutoReplyWarning";
     public const int MaxReviewQueueItems = 300;
 
     public static readonly string[] DefaultQuranFields =
@@ -112,10 +126,13 @@ public class AppDatabase : SQLiteOpenHelper
     }
 
     private static bool _indexesEnsured = false;
+    private int _batchDepth = 0;
     private List<StudentRecord>? _batchStudentsCache;
     private List<string>? _batchFieldsCache;
     private Dictionary<string, BatchStudentHistory>? _batchHistoryCache;
     private Dictionary<string, Dictionary<string, AttendanceRecord>>? _batchAttendanceByDateCache;
+    private Dictionary<string, Dictionary<string, int>>? _batchSenderNameCounts;
+    private Dictionary<string, string>? _batchSenderDisplayNames;
 
     public AppDatabase(Context context) : base(context, DbName, null, DbVersion) { }
 
@@ -136,18 +153,27 @@ public class AppDatabase : SQLiteOpenHelper
 
     public void BeginBatchCache()
     {
+        _batchDepth++;
+        if (_batchDepth > 1) return;
         _batchStudentsCache = GetAllStudentsInternal();
         _batchFieldsCache = GetDynamicFieldsInternal();
         _batchHistoryCache = new Dictionary<string, BatchStudentHistory>();
         _batchAttendanceByDateCache = new Dictionary<string, Dictionary<string, AttendanceRecord>>();
+        _batchSenderNameCounts = new Dictionary<string, Dictionary<string, int>>();
+        _batchSenderDisplayNames = new Dictionary<string, string>();
     }
 
     public void EndBatchCache()
     {
+        if (_batchDepth <= 0) return;
+        _batchDepth--;
+        if (_batchDepth > 0) return;
         _batchStudentsCache = null;
         _batchFieldsCache = null;
         _batchHistoryCache = null;
         _batchAttendanceByDateCache = null;
+        _batchSenderNameCounts = null;
+        _batchSenderDisplayNames = null;
     }
 
     public static string CleanPersonDisplayName(string? rawName)
@@ -244,11 +270,7 @@ public class AppDatabase : SQLiteOpenHelper
         if (absenceMode == 1)
             return firstAttendanceDate ?? "";
         if (absenceMode == 2)
-        {
-            if (!string.IsNullOrWhiteSpace(st.AddedDate))
-                return st.AddedDate.Trim();
-            return firstAttendanceDate ?? "";
-        }
+            return !string.IsNullOrWhiteSpace(st.AddedDate) ? st.AddedDate.Trim() : "";
         return "";
     }
 
@@ -300,12 +322,213 @@ public class AppDatabase : SQLiteOpenHelper
 
     public static void RenameRequiredField(ISharedPreferences? prefs, string oldKey, string newKey)
     {
-        if (prefs == null || string.IsNullOrWhiteSpace(oldKey)) return;
-        var set = GetRequiredFields(prefs);
-        if (set.Remove(oldKey.Trim()) && !string.IsNullOrWhiteSpace(newKey))
+        RenameFieldMetadata(prefs, oldKey, newKey);
+    }
+
+    public static HashSet<string> GetQuranFields(ISharedPreferences? prefs)
+    {
+        if (prefs == null || !prefs.Contains("QuranFields"))
+            return new HashSet<string>(DefaultQuranFields);
+
+        string raw = prefs.GetString("QuranFields", "") ?? "";
+        var set = new HashSet<string>();
+        foreach (var part in raw.Split('|', StringSplitOptions.RemoveEmptyEntries))
         {
-            set.Add(newKey.Trim());
-            prefs.Edit()?.PutString("RequiredFields", string.Join("|", set))?.Apply();
+            string trimmed = part.Trim();
+            if (!string.IsNullOrWhiteSpace(trimmed)) set.Add(trimmed);
+        }
+        return set;
+    }
+
+    public static void SetFieldQuranic(ISharedPreferences? prefs, string fieldKey, bool isQuranic)
+    {
+        if (prefs == null || string.IsNullOrWhiteSpace(fieldKey)) return;
+        string clean = fieldKey.Trim();
+        var set = GetQuranFields(prefs);
+        if (isQuranic) set.Add(clean);
+        else set.Remove(clean);
+        prefs.Edit()?.PutString("QuranFields", string.Join("|", set))?.Apply();
+
+        // عند تحويل قسم جديد إلى قرآني يُفعَّل له توحيد الصيغة افتراضياً
+        var fmtSet = GetFormattedQuranFields(prefs);
+        if (isQuranic) fmtSet.Add(clean);
+        else fmtSet.Remove(clean);
+        prefs.Edit()?.PutString("FormattedQuranFields", string.Join("|", fmtSet))?.Apply();
+    }
+
+    public static Dictionary<string, FixedFieldConfig> GetFixedFieldConfigs(ISharedPreferences? prefs)
+    {
+        var map = new Dictionary<string, FixedFieldConfig>();
+        if (prefs == null) return map;
+
+        string json = prefs.GetString("FieldFixedValuesJson", "") ?? "";
+        if (!string.IsNullOrWhiteSpace(json))
+        {
+            try
+            {
+                var parsed = JsonSerializer.Deserialize<Dictionary<string, FixedFieldConfig>>(json);
+                if (parsed != null) map = parsed;
+            }
+            catch { }
+        }
+
+        // ترحيل تلقائي لقيمة «شيخ الحلقة» القديمة إن وُجدت
+        string legacySheikh = prefs.GetString("FixedSheikhName", "")?.Trim() ?? "";
+        if (!string.IsNullOrWhiteSpace(legacySheikh) && !map.ContainsKey("شيخ الحلقة"))
+        {
+            bool legacyOverride = prefs.GetBoolean("OverrideSheikh", false);
+            map["شيخ الحلقة"] = new FixedFieldConfig { Value = legacySheikh, OverrideStudent = legacyOverride };
+            SaveFixedFieldConfigs(prefs, map);
+        }
+
+        return map;
+    }
+
+    private static void SaveFixedFieldConfigs(ISharedPreferences? prefs, Dictionary<string, FixedFieldConfig> map)
+    {
+        if (prefs == null) return;
+        string json = JsonSerializer.Serialize(map);
+        var editor = prefs.Edit();
+        editor?.PutString("FieldFixedValuesJson", json);
+        if (map.TryGetValue("شيخ الحلقة", out var shCfg) && !string.IsNullOrWhiteSpace(shCfg.Value))
+        {
+            editor?.PutString("FixedSheikhName", shCfg.Value);
+            editor?.PutBoolean("OverrideSheikh", shCfg.OverrideStudent);
+        }
+        else
+        {
+            editor?.PutString("FixedSheikhName", "");
+            editor?.PutBoolean("OverrideSheikh", false);
+        }
+        editor?.Apply();
+    }
+
+    public static void SetFixedFieldConfig(ISharedPreferences? prefs, string fieldKey, string value, bool overrideStudent)
+    {
+        if (prefs == null || string.IsNullOrWhiteSpace(fieldKey)) return;
+        string key = fieldKey.Trim();
+        string val = (value ?? "").Trim();
+        var map = GetFixedFieldConfigs(prefs);
+        if (string.IsNullOrWhiteSpace(val))
+            map.Remove(key);
+        else
+            map[key] = new FixedFieldConfig { Value = val, OverrideStudent = overrideStudent };
+        SaveFixedFieldConfigs(prefs, map);
+    }
+
+    public static void ApplyFixedFieldValues(ISharedPreferences? prefs, Dictionary<string, string> fields, string status)
+    {
+        var configs = GetFixedFieldConfigs(prefs);
+        if (configs.Count == 0) return;
+
+        foreach (var kv in configs)
+        {
+            if (string.IsNullOrWhiteSpace(kv.Value.Value)) continue;
+            if (kv.Key == "السبب" && status == "حاضر") continue;
+
+            if (kv.Value.OverrideStudent)
+            {
+                fields[kv.Key] = kv.Value.Value;
+            }
+            else
+            {
+                if (!fields.TryGetValue(kv.Key, out var cur) || string.IsNullOrWhiteSpace(cur) || cur == "لم يُحدد")
+                    fields[kv.Key] = kv.Value.Value;
+            }
+        }
+    }
+
+    public static HashSet<string> GetPrintableFields(ISharedPreferences? prefs, List<string> allDynamicFields)
+    {
+        var eligible = allDynamicFields.Where(f => f != "الاسم" && f != "التاريخ" && f != "اليوم").ToList();
+        if (prefs == null || !prefs.Contains("PrintableFields"))
+            return new HashSet<string>(eligible);
+
+        string raw = prefs.GetString("PrintableFields", "") ?? "";
+        var set = new HashSet<string>();
+        foreach (var part in raw.Split('|', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string trimmed = part.Trim();
+            if (!string.IsNullOrWhiteSpace(trimmed)) set.Add(trimmed);
+        }
+        return set;
+    }
+
+    public static void SetPrintableFields(ISharedPreferences? prefs, IEnumerable<string> fields)
+    {
+        if (prefs == null) return;
+        prefs.Edit()?.PutString("PrintableFields", string.Join("|", fields.Select(f => f.Trim()).Where(f => !string.IsNullOrEmpty(f))))?.Apply();
+    }
+
+    public static bool ShouldPrintFixedFieldsInHeaderOnly(ISharedPreferences? prefs) =>
+        prefs?.GetBoolean("PrintFixedFieldsInHeaderOnly", true) ?? true;
+
+    public static void RenameFieldMetadata(ISharedPreferences? prefs, string oldKey, string newKey)
+    {
+        if (prefs == null || string.IsNullOrWhiteSpace(oldKey) || string.IsNullOrWhiteSpace(newKey)) return;
+        string ok = oldKey.Trim();
+        string nk = newKey.Trim();
+        if (ok == nk) return;
+
+        // RequiredFields
+        var req = GetRequiredFields(prefs);
+        if (req.Remove(ok))
+        {
+            req.Add(nk);
+            prefs.Edit()?.PutString("RequiredFields", string.Join("|", req))?.Apply();
+        }
+
+        // QuranFields
+        var qf = GetQuranFields(prefs);
+        if (qf.Remove(ok))
+        {
+            qf.Add(nk);
+            prefs.Edit()?.PutString("QuranFields", string.Join("|", qf))?.Apply();
+        }
+
+        // FormattedQuranFields
+        var ff = GetFormattedQuranFields(prefs);
+        if (ff.Remove(ok))
+        {
+            ff.Add(nk);
+            prefs.Edit()?.PutString("FormattedQuranFields", string.Join("|", ff))?.Apply();
+        }
+
+        // PrintableFields
+        if (prefs.Contains("PrintableFields"))
+        {
+            var pf = (prefs.GetString("PrintableFields", "") ?? "")
+                .Split('|', StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim()).ToHashSet();
+            if (pf.Remove(ok))
+            {
+                pf.Add(nk);
+                prefs.Edit()?.PutString("PrintableFields", string.Join("|", pf))?.Apply();
+            }
+        }
+
+        // FixedFieldConfigs
+        var fixedMap = GetFixedFieldConfigs(prefs);
+        if (fixedMap.TryGetValue(ok, out var cfg))
+        {
+            fixedMap.Remove(ok);
+            fixedMap[nk] = cfg;
+            SaveFixedFieldConfigs(prefs, fixedMap);
+        }
+    }
+
+    public static void DeleteFieldMetadata(ISharedPreferences? prefs, string fieldKey)
+    {
+        if (prefs == null || string.IsNullOrWhiteSpace(fieldKey)) return;
+        string k = fieldKey.Trim();
+        SetFieldRequired(prefs, k, false);
+        SetFieldQuranic(prefs, k, false);
+        SetFixedFieldConfig(prefs, k, "", false);
+        if (prefs.Contains("PrintableFields"))
+        {
+            var pf = (prefs.GetString("PrintableFields", "") ?? "")
+                .Split('|', StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim()).ToHashSet();
+            if (pf.Remove(k))
+                prefs.Edit()?.PutString("PrintableFields", string.Join("|", pf))?.Apply();
         }
     }
 
@@ -376,7 +599,8 @@ public class AppDatabase : SQLiteOpenHelper
 
         db.ExecSQL(@"CREATE TABLE IF NOT EXISTS DynamicFields (
                         Id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        FieldKey TEXT UNIQUE)");
+                        FieldKey TEXT UNIQUE,
+                        SortOrder INTEGER DEFAULT 0)");
 
         db.ExecSQL(@"CREATE TABLE IF NOT EXISTS Attendance (
                         Id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -404,10 +628,11 @@ public class AppDatabase : SQLiteOpenHelper
             "المراجعة الفردية", "المراجعة الجماعية", "التجويد", "شيخ الحلقة", "السبب"
         };
 
-        foreach (var field in defaultFields)
+        for (int idx = 0; idx < defaultFields.Length; idx++)
         {
             var values = new ContentValues();
-            values.Put("FieldKey", field);
+            values.Put("FieldKey", defaultFields[idx]);
+            values.Put("SortOrder", idx + 1);
             db.InsertWithOnConflict("DynamicFields", null, values, Conflict.Ignore);
         }
 
@@ -519,6 +744,12 @@ public class AppDatabase : SQLiteOpenHelper
         if (oldVersion < 8)
         {
             try { db.ExecSQL("ALTER TABLE Students ADD COLUMN AddedDate TEXT DEFAULT ''"); } catch { }
+        }
+
+        if (oldVersion < 9)
+        {
+            try { db.ExecSQL("ALTER TABLE DynamicFields ADD COLUMN SortOrder INTEGER DEFAULT 0"); } catch { }
+            try { db.ExecSQL("UPDATE DynamicFields SET SortOrder = Id WHERE SortOrder IS NULL OR SortOrder = 0"); } catch { }
         }
     }
 
@@ -912,6 +1143,67 @@ public class AppDatabase : SQLiteOpenHelper
         WritableDatabase!.Delete("IgnoredMessages", null, null);
     }
 
+    public static bool AreSimilarStudentNames(string? nameA, string? nameB)
+    {
+        string normA = NormalizePersonName(nameA);
+        string normB = NormalizePersonName(nameB);
+        if (string.IsNullOrEmpty(normA) || string.IsNullOrEmpty(normB)) return false;
+
+        string compA = normA.Replace(" ", "");
+        string compB = normB.Replace(" ", "");
+        if (compA == compB) return true;
+
+        var wordsA = normA.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var wordsB = normB.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (wordsA.Length == 0 || wordsB.Length == 0) return false;
+
+        // يشترط تطابق الاسم الأول (أو فرق حرف واحد للأسماء >= 4 حروف)
+        bool firstMatches = wordsA[0] == wordsB[0] ||
+                            (wordsA[0].Length >= 4 && wordsB[0].Length >= 4 && ArabicHelper.Levenshtein(wordsA[0], wordsB[0]) <= 1);
+        if (!firstMatches) return false;
+
+        // تشابه إملائي بحرف واحد على كامل الاسم (مثل: علي حسين ازين / علي حسين زين)
+        if (wordsA.Length >= 2 && wordsB.Length >= 2 && Math.Min(compA.Length, compB.Length) >= 7 &&
+            ArabicHelper.Levenshtein(compA, compB) <= 1)
+            return true;
+
+        // تطابق الاسم المختصر داخل الكامل بالترتيب (أنس حيدر محفل داخل أنس حيدر أحمد حسن محفل، لؤي الروحاني داخل لؤي كمال محمد الروحاني، بندر مكين أنس داخل بندر مكين أنس الاهدل)
+        var shorter = wordsA.Length <= wordsB.Length ? wordsA : wordsB;
+        var longer = wordsA.Length <= wordsB.Length ? wordsB : wordsA;
+        if (shorter.Length < 2) return false;
+
+        int j = 0;
+        for (int i = 0; i < shorter.Length; i++)
+        {
+            bool foundWord = false;
+            while (j < longer.Length)
+            {
+                string sw = shorter[i];
+                string lw = longer[j];
+                j++;
+                if (sw == lw || (sw.Length >= 4 && lw.Length >= 4 && ArabicHelper.Levenshtein(sw, lw) <= 1))
+                {
+                    foundWord = true;
+                    break;
+                }
+            }
+            if (!foundWord) return false;
+        }
+
+        // إذا كان القصير كلمتين فقط، يشترط أن يتطابق اللقب الأخير أيضاً (لتفادي دمج اسمين ثنائيين مختلفين العائلة)
+        if (shorter.Length == 2)
+        {
+            string sLast = shorter[^1];
+            string lLast = longer[^1];
+            bool lastMatches = sLast == lLast ||
+                               (sLast.Length >= 4 && lLast.Length >= 4 && ArabicHelper.Levenshtein(sLast, lLast) <= 1);
+            return lastMatches;
+        }
+
+        // إذا كان القصير 3 كلمات فأكثر وكلها موجودة بالترتيب داخل الاسم الأطول
+        return true;
+    }
+
     public bool AddStudent(string phone, string name)
     {
         string cleanName = CleanPersonDisplayName(name);
@@ -919,13 +1211,44 @@ public class AppDatabase : SQLiteOpenHelper
         if (string.IsNullOrWhiteSpace(cleanName) || IsGroupTitleAsName(cleanName)) return false;
 
         string targetComp = NormalizePersonCompact(cleanName);
-        var existing = GetAllStudents().FirstOrDefault(s =>
+        string cleanLast9 = ArabicHelper.Last9Digits(cleanPhone);
+        var allStudents = GetAllStudents();
+
+        // 1. تطابق حرفي كامل
+        var existing = allStudents.FirstOrDefault(s =>
             s.GetAllKnownNames().Any(kn => NormalizePersonCompact(kn) == targetComp));
+
+        // 2. تطابق ذكي (نفس الرقم + نفس الاسم الأول، أو تداخل/تشابه إملائي بدون تعارض رقم)
+        if (existing == null)
+        {
+            var newWords = NormalizePersonName(cleanName).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            existing = allStudents.FirstOrDefault(s =>
+            {
+                string sLast9 = ArabicHelper.Last9Digits(s.Phone);
+                bool samePhone = cleanLast9.Length >= 7 && sLast9.Length >= 7 && cleanLast9 == sLast9;
+                bool conflictingPhone = cleanLast9.Length >= 7 && sLast9.Length >= 7 && cleanLast9 != sLast9;
+                if (conflictingPhone) return false;
+
+                if (samePhone && newWords.Length > 0)
+                {
+                    bool firstMatch = s.GetAllKnownNames().Any(kn =>
+                    {
+                        var sw = NormalizePersonName(kn).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                        return sw.Length > 0 && (sw[0] == newWords[0] ||
+                            (sw[0].Length >= 4 && newWords[0].Length >= 4 && ArabicHelper.Levenshtein(sw[0], newWords[0]) <= 1));
+                    });
+                    if (firstMatch) return true;
+                }
+
+                return s.GetAllKnownNames().Any(kn => AreSimilarStudentNames(kn, cleanName));
+            });
+        }
 
         if (existing != null)
         {
             if (string.IsNullOrEmpty(existing.Phone) && !string.IsNullOrEmpty(cleanPhone))
                 UpdateStudent(existing.Id, existing.Phone, existing.Name, cleanPhone, existing.Name);
+            AddStudentAlias(existing.Id, cleanName);
             return true;
         }
 
@@ -939,6 +1262,112 @@ public class AppDatabase : SQLiteOpenHelper
         if (inserted && _batchStudentsCache != null)
             _batchStudentsCache = GetAllStudentsInternal();
         return inserted;
+    }
+
+    public void UpdateStudentAddedDate(int studentId, string isoDate)
+    {
+        if (studentId <= 0) return;
+        var v = new ContentValues();
+        v.Put("AddedDate", (isoDate ?? "").Trim());
+        WritableDatabase!.Update("Students", v, "Id = ?", new[] { studentId.ToString() });
+        if (_batchStudentsCache != null)
+            _batchStudentsCache = GetAllStudentsInternal();
+    }
+
+    public int SetAddedDateForAllStudents(string isoDate, bool onlyEmpty)
+    {
+        string clean = (isoDate ?? "").Trim();
+        var v = new ContentValues();
+        v.Put("AddedDate", clean);
+        int affected = onlyEmpty
+            ? WritableDatabase!.Update("Students", v, "AddedDate IS NULL OR TRIM(AddedDate) = ''", null)
+            : WritableDatabase!.Update("Students", v, null, null);
+        if (_batchStudentsCache != null)
+            _batchStudentsCache = GetAllStudentsInternal();
+        return affected;
+    }
+
+    public List<DuplicateStudentGroup> FindPotentialDuplicateGroups()
+    {
+        var students = GetAllStudents();
+        int n = students.Count;
+        var groups = new List<DuplicateStudentGroup>();
+        if (n < 2) return groups;
+
+        int[] parent = Enumerable.Range(0, n).ToArray();
+        int Find(int x) { while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; }
+        void Union(int a, int b) { int ra = Find(a), rb = Find(b); if (ra != rb) parent[rb] = ra; }
+
+        var reasonsByRoot = new Dictionary<int, string>();
+
+        for (int i = 0; i < n; i++)
+        {
+            string pI = ArabicHelper.Last9Digits(students[i].Phone);
+            var wI = NormalizePersonName(students[i].Name).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+            for (int j = i + 1; j < n; j++)
+            {
+                string pJ = ArabicHelper.Last9Digits(students[j].Phone);
+                bool samePhone = pI.Length >= 7 && pJ.Length >= 7 && pI == pJ;
+                bool conflictingPhone = pI.Length >= 7 && pJ.Length >= 7 && pI != pJ;
+                if (conflictingPhone) continue;
+
+                string reason = "";
+                if (samePhone && wI.Length > 0)
+                {
+                    var wJ = NormalizePersonName(students[j].Name).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    if (wJ.Length > 0 && (wI[0] == wJ[0] ||
+                        (wI[0].Length >= 4 && wJ[0].Length >= 4 && ArabicHelper.Levenshtein(wI[0], wJ[0]) <= 1)))
+                    {
+                        reason = "نفس رقم الهاتف وتشابه الاسم";
+                    }
+                }
+
+                if (string.IsNullOrEmpty(reason) &&
+                    students[i].GetAllKnownNames().Any(a => students[j].GetAllKnownNames().Any(b => AreSimilarStudentNames(a, b))))
+                {
+                    reason = "تداخل أو تشابه إملائي في الاسم";
+                }
+
+                if (!string.IsNullOrEmpty(reason))
+                {
+                    Union(i, j);
+                    int r = Find(i);
+                    if (!reasonsByRoot.ContainsKey(r)) reasonsByRoot[r] = reason;
+                }
+            }
+        }
+
+        var buckets = new Dictionary<int, List<StudentRecord>>();
+        for (int i = 0; i < n; i++)
+        {
+            int r = Find(i);
+            if (!buckets.TryGetValue(r, out var list))
+            {
+                list = new List<StudentRecord>();
+                buckets[r] = list;
+            }
+            list.Add(students[i]);
+        }
+
+        foreach (var kv in buckets)
+        {
+            if (kv.Value.Count < 2) continue;
+            // اقتراح الاسم الأطول والأكمل (مع تفضيل من لديه رقم هاتف) كملف رئيسي
+            var primary = kv.Value
+                .OrderByDescending(s => !string.IsNullOrEmpty(s.Phone) ? 1 : 0)
+                .ThenByDescending(s => s.Name.Length)
+                .First();
+
+            groups.Add(new DuplicateStudentGroup
+            {
+                SuggestedPrimary = primary,
+                Members = kv.Value,
+                MatchReason = reasonsByRoot.TryGetValue(kv.Key, out var mr) ? mr : "تشابه في الاسم"
+            });
+        }
+
+        return groups.OrderBy(g => g.SuggestedPrimary.Name).ToList();
     }
 
     public void AddStudentAlias(int studentId, string aliasName)
@@ -1347,8 +1776,7 @@ public class AppDatabase : SQLiteOpenHelper
         int printMode = GetRecitationPrintMode(prefs);
         string customTemplate = GetRecitationCustomTemplate(prefs);
         var formattedFields = GetFormattedQuranFields(prefs);
-        bool overrideSheikh = prefs?.GetBoolean("OverrideSheikh", false) ?? false;
-        string fixedSheikh = prefs?.GetString("FixedSheikhName", "")?.Trim() ?? "";
+        var quranFields = GetQuranFields(prefs);
 
         var allRows = new List<AttendanceRecord>();
         using (var c = ReadableDatabase!.RawQuery(
@@ -1391,7 +1819,7 @@ public class AppDatabase : SQLiteOpenHelper
                     lastProgressByKey.TryGetValue(rec.StudentKey, out var prev);
                     if (!lastProgressByKey.ContainsKey(rec.StudentKey)) prev = (-1, 0);
 
-                    foreach (var qf in DefaultQuranFields)
+                    foreach (var qf in quranFields)
                     {
                         if (!fields.TryGetValue(qf, out var rawVal) || string.IsNullOrWhiteSpace(rawVal) || rawVal == "لم يُحدد")
                             continue;
@@ -1428,8 +1856,7 @@ public class AppDatabase : SQLiteOpenHelper
                     }
                 }
 
-                if (overrideSheikh && !string.IsNullOrWhiteSpace(fixedSheikh))
-                    fields["شيخ الحلقة"] = fixedSheikh;
+                ApplyFixedFieldValues(prefs, fields, rec.Status);
 
                 SaveAttendanceRow(rec.StudentKey, rec.StudentPhone, rec.StudentName, rec.Status, rec.RecordDate, rec.HijriDate, rec.RecordTime, fields, verses);
                 updated++;
@@ -1470,9 +1897,22 @@ public class AppDatabase : SQLiteOpenHelper
     {
         string cleanKey = fieldKey.Replace(":", "").Replace("*", "").Replace("_", "").Trim();
         if (string.IsNullOrWhiteSpace(cleanKey)) return false;
+
+        int nextOrder = 1;
+        try
+        {
+            using var c = ReadableDatabase!.RawQuery("SELECT COALESCE(MAX(SortOrder), 0) + 1 FROM DynamicFields", null);
+            if (c != null && c.MoveToFirst()) nextOrder = Math.Max(1, c.GetInt(0));
+        }
+        catch { }
+
         var values = new ContentValues();
         values.Put("FieldKey", cleanKey);
-        return WritableDatabase!.InsertWithOnConflict("DynamicFields", null, values, Conflict.Ignore) != -1;
+        values.Put("SortOrder", nextOrder);
+        bool inserted = WritableDatabase!.InsertWithOnConflict("DynamicFields", null, values, Conflict.Ignore) != -1;
+        if (inserted && _batchFieldsCache != null)
+            _batchFieldsCache = GetDynamicFieldsInternal();
+        return inserted;
     }
 
     public void UpdateDynamicField(string oldKey, string newKey)
@@ -1482,17 +1922,61 @@ public class AppDatabase : SQLiteOpenHelper
         var v = new ContentValues();
         v.Put("FieldKey", cleanNew);
         WritableDatabase!.Update("DynamicFields", v, "FieldKey = ?", new[] { oldKey });
+        if (_batchFieldsCache != null)
+            _batchFieldsCache = GetDynamicFieldsInternal();
+    }
+
+    public bool MoveDynamicField(string fieldKey, int direction)
+    {
+        var ordered = new List<(int Id, string Key)>();
+        using (var c = ReadableDatabase!.RawQuery(
+            "SELECT Id, FieldKey FROM DynamicFields ORDER BY COALESCE(NULLIF(SortOrder, 0), Id) ASC, Id ASC", null))
+        {
+            while (c != null && c.MoveToNext())
+                ordered.Add((c.GetInt(0), c.GetString(1) ?? ""));
+        }
+
+        int idx = ordered.FindIndex(x => x.Key == fieldKey);
+        int targetIdx = idx + direction;
+        if (idx < 0 || targetIdx < 0 || targetIdx >= ordered.Count) return false;
+
+        var temp = ordered[idx];
+        ordered[idx] = ordered[targetIdx];
+        ordered[targetIdx] = temp;
+
+        var wDb = WritableDatabase!;
+        wDb.BeginTransaction();
+        try
+        {
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                var v = new ContentValues();
+                v.Put("SortOrder", i + 1);
+                wDb.Update("DynamicFields", v, "Id = ?", new[] { ordered[i].Id.ToString() });
+            }
+            wDb.SetTransactionSuccessful();
+        }
+        finally
+        {
+            wDb.EndTransaction();
+        }
+        if (_batchFieldsCache != null)
+            _batchFieldsCache = GetDynamicFieldsInternal();
+        return true;
     }
 
     public void DeleteDynamicField(string fieldKey)
     {
         WritableDatabase!.Delete("DynamicFields", "FieldKey = ?", new[] { fieldKey });
+        if (_batchFieldsCache != null)
+            _batchFieldsCache = GetDynamicFieldsInternal();
     }
 
     private List<string> GetDynamicFieldsInternal()
     {
         var list = new List<string>();
-        using var c = ReadableDatabase!.RawQuery("SELECT FieldKey FROM DynamicFields ORDER BY Id ASC", null);
+        using var c = ReadableDatabase!.RawQuery(
+            "SELECT FieldKey FROM DynamicFields ORDER BY COALESCE(NULLIF(SortOrder, 0), Id) ASC, Id ASC", null);
         while (c != null && c.MoveToNext()) list.Add(c.GetString(0)!);
         return list;
     }
@@ -1526,33 +2010,79 @@ public class AppDatabase : SQLiteOpenHelper
         var contacts = ContactsHelper.LoadAllContacts(ctx);
         if (contacts.Count == 0) return 0;
 
-        var students = GetAllStudents();
+        // تجهيز فهرس سريع لجهات الاتصال مرة واحدة قبل الحلقة
+        var preparedContacts = contacts
+            .Select(c => (c.Name, c.Phone, Norm: NormalizePersonName(c.Name), Comp: NormalizePersonCompact(c.Name)))
+            .Where(c => !string.IsNullOrEmpty(c.Comp) && !string.IsNullOrEmpty(c.Phone))
+            .ToList();
+        if (preparedContacts.Count == 0) return 0;
+
+        var contactByCompact = new Dictionary<string, string>();
+        foreach (var pc in preparedContacts)
+        {
+            if (!contactByCompact.ContainsKey(pc.Comp))
+                contactByCompact[pc.Comp] = pc.Phone;
+        }
+
+        var students = GetAllStudentsInternal();
         int linked = 0;
 
-        foreach (var st in students)
+        var wDb = WritableDatabase!;
+        wDb.BeginTransaction();
+        try
         {
-            if (!string.IsNullOrEmpty(st.Phone)) continue;
-
-            var match = contacts.FirstOrDefault(c =>
+            foreach (var st in students)
             {
-                string cn = NormalizePersonName(c.Name);
-                string cc = NormalizePersonCompact(c.Name);
-                if (string.IsNullOrEmpty(cc)) return false;
+                if (!string.IsNullOrEmpty(st.Phone)) continue;
 
-                return st.GetAllKnownNames().Any(kn =>
+                string foundPhone = "";
+                foreach (var kn in st.GetAllKnownNames())
                 {
-                    string stn = NormalizePersonName(kn);
                     string stc = NormalizePersonCompact(kn);
-                    return cc == stc || cn.Contains(stn) || stn.Contains(cn);
-                });
-            });
+                    if (string.IsNullOrEmpty(stc)) continue;
+                    if (contactByCompact.TryGetValue(stc, out var exactPhone))
+                    {
+                        foundPhone = exactPhone;
+                        break;
+                    }
+                }
 
-            if (!string.IsNullOrEmpty(match.Phone))
-            {
-                UpdateStudent(st.Id, st.Phone, st.Name, match.Phone, st.Name);
-                linked++;
+                if (string.IsNullOrEmpty(foundPhone))
+                {
+                    var match = preparedContacts.FirstOrDefault(c =>
+                        st.GetAllKnownNames().Any(kn =>
+                        {
+                            string stn = NormalizePersonName(kn);
+                            return !string.IsNullOrEmpty(stn) &&
+                                   (c.Norm.Contains(stn) || stn.Contains(c.Norm) || AreSimilarStudentNames(c.Name, kn));
+                        }));
+                    foundPhone = match.Phone ?? "";
+                }
+
+                if (!string.IsNullOrEmpty(foundPhone))
+                {
+                    string cleanNewPhone = ArabicHelper.CleanPhone(foundPhone);
+                    string oldKey = MakeStudentKey(st.Phone, st.Name);
+                    string newKey = MakeStudentKey(cleanNewPhone, st.Name);
+
+                    var v = new ContentValues();
+                    v.Put("Phone", cleanNewPhone);
+                    wDb.Update("Students", v, "Id = ?", new[] { st.Id.ToString() });
+
+                    var av = new ContentValues();
+                    av.Put("StudentKey", newKey);
+                    av.Put("StudentPhone", cleanNewPhone);
+                    wDb.UpdateWithOnConflict("Attendance", av, "StudentKey = ?", new[] { oldKey }, Conflict.Replace);
+                    linked++;
+                }
             }
+            wDb.SetTransactionSuccessful();
         }
+        finally
+        {
+            wDb.EndTransaction();
+        }
+
         return linked;
     }
 
@@ -1604,7 +2134,8 @@ public class AppDatabase : SQLiteOpenHelper
                 string sn = NormalizePersonName(kn);
                 string sc = NormalizePersonCompact(kn);
                 return !string.IsNullOrEmpty(sc) &&
-                       (sc == compQ || sn == normQ || sn.Contains(normQ) || normQ.Contains(sn));
+                       (sc == compQ || sn == normQ || sn.Contains(normQ) || normQ.Contains(sn) ||
+                        AreSimilarStudentNames(kn, queryName));
             }));
         if (exact != null) return exact;
 
@@ -1811,22 +2342,62 @@ public class AppDatabase : SQLiteOpenHelper
             }
 
             bool checkSenderMismatch = prefs?.GetBoolean("DevCheckSenderMismatch", false) ?? false;
-            if (checkSenderMismatch && !string.IsNullOrWhiteSpace(rawSender) && !IsGroupTitleAsName(rawSender) && !string.IsNullOrWhiteSpace(cardName))
+            if (!string.IsNullOrWhiteSpace(rawSender) && !IsGroupTitleAsName(rawSender) && !string.IsNullOrWhiteSpace(cardName))
             {
                 string senderClean = CleanPersonDisplayName(rawSender);
                 var senderStudent = FindMatchingStudent(ctx, rawSender, "", allowContactLookup: !isFromChatExport);
-                string senderCanonical = senderStudent?.Name ?? senderClean;
+                string senderKeyNorm = ArabicHelper.Last9Digits(rawSender);
+                if (senderKeyNorm.Length < 7) senderKeyNorm = NormalizePersonCompact(senderClean);
+
+                string dominantSenderName = "";
+                if (isFromChatExport && _batchSenderNameCounts != null && !string.IsNullOrEmpty(senderKeyNorm) &&
+                    _batchSenderNameCounts.TryGetValue(senderKeyNorm, out var sHistMap) && sHistMap.Count > 0)
+                {
+                    var topEntry = sHistMap.OrderByDescending(kv => kv.Value).First();
+                    if (topEntry.Value >= 2 && _batchSenderDisplayNames != null &&
+                        _batchSenderDisplayNames.TryGetValue(topEntry.Key, out var domDisp))
+                    {
+                        dominantSenderName = domDisp;
+                    }
+                }
+
+                string senderCanonical = senderStudent?.Name
+                    ?? (!string.IsNullOrWhiteSpace(dominantSenderName) ? dominantSenderName : senderClean);
                 string targetCanonical = matched?.Name ?? cardName;
 
-                bool samePerson = NormalizePersonCompact(senderCanonical) == NormalizePersonCompact(targetCanonical);
+                bool samePerson = NormalizePersonCompact(senderCanonical) == NormalizePersonCompact(targetCanonical) ||
+                                  AreSimilarStudentNames(senderCanonical, targetCanonical);
                 bool authorizedProxy = IsSenderAuthorizedForStudent(prefs, senderCanonical, targetCanonical) ||
                                        IsSenderAuthorizedForStudent(prefs, senderClean, targetCanonical);
                 bool sharedPhoneMatch = IsSharedPhoneAuthorized(ctx, rawSender, cardName, matched, !isFromChatExport);
 
-                if (!string.IsNullOrWhiteSpace(senderCanonical) && !samePerson && !authorizedProxy && !sharedPhoneMatch)
+                bool hasStrongExportConflict = isFromChatExport &&
+                    (senderStudent != null || !string.IsNullOrWhiteSpace(dominantSenderName)) &&
+                    !samePerson && !authorizedProxy && !sharedPhoneMatch;
+
+                if ((checkSenderMismatch || hasStrongExportConflict) &&
+                    !string.IsNullOrWhiteSpace(senderCanonical) && !samePerson && !authorizedProxy && !sharedPhoneMatch)
                 {
-                    AddIgnoredMessage(rawSender, messageText, tsAnchor, $"⚠️ اختلاف الاسم ({targetCanonical}) عن المرسل ({senderCanonical})");
+                    AddIgnoredMessage(rawSender, messageText, tsAnchor,
+                        $"⚠️ اختلاف الاسم ({targetCanonical}) عن المرسل ({senderCanonical}) — احتمال نسيان تعديل الاسم بعد النسخ");
                     return ("", "", "", "", new());
+                }
+
+                // تسجيل الهوية المعتادة لهذا المرسل أثناء الاستيراد الجماعي
+                if (_batchSenderNameCounts != null && !string.IsNullOrEmpty(senderKeyNorm))
+                {
+                    string tComp = NormalizePersonCompact(targetCanonical);
+                    if (!string.IsNullOrEmpty(tComp))
+                    {
+                        if (!_batchSenderNameCounts.TryGetValue(senderKeyNorm, out var cntMap))
+                        {
+                            cntMap = new Dictionary<string, int>();
+                            _batchSenderNameCounts[senderKeyNorm] = cntMap;
+                        }
+                        cntMap[tComp] = cntMap.TryGetValue(tComp, out var curC) ? curC + 1 : 1;
+                        if (_batchSenderDisplayNames != null && !_batchSenderDisplayNames.ContainsKey(tComp))
+                            _batchSenderDisplayNames[tComp] = targetCanonical;
+                    }
                 }
             }
 
@@ -1850,7 +2421,7 @@ public class AppDatabase : SQLiteOpenHelper
 
             if (status == "حاضر")
             {
-                string[] qCheckFields = { "التسميع", "المراجعة الفردية", "المراجعة الجماعية" };
+                var qCheckFields = GetQuranFields(prefs).Where(f => f != "التلقين").ToList();
                 foreach (var qcf in qCheckFields)
                 {
                     if (extracted.TryGetValue(qcf, out var qVal) && !string.IsNullOrWhiteSpace(qVal) &&
@@ -1948,9 +2519,13 @@ public class AppDatabase : SQLiteOpenHelper
 
         int recitedVerses = 0;
         var warningParts = new List<string>();
+        var autoReplyParts = new List<string>();
         bool checkSurahSequence = prefs?.GetBoolean("DevCheckSurahSequence", true) ?? true;
+        bool autoReplyGeneral = prefs?.GetBoolean("AutoReplyRecitationErrors", false) ?? false;
+        bool autoReplySeq = checkSurahSequence && (prefs?.GetBoolean("AutoReplySurahSequence", false) ?? false);
+        var quranFields = GetQuranFields(prefs);
 
-        foreach (var qf in DefaultQuranFields)
+        foreach (var qf in quranFields)
         {
             if (extracted.TryGetValue(qf, out string? rawVal) && !string.IsNullOrWhiteSpace(rawVal))
             {
@@ -1989,7 +2564,10 @@ public class AppDatabase : SQLiteOpenHelper
                 {
                     recitedVerses = vCount;
                     if (!string.IsNullOrWhiteSpace(warn))
+                    {
                         warningParts.Add(warn);
+                        if (autoReplyGeneral) autoReplyParts.Add(warn);
+                    }
 
                     if (checkSurahSequence && prevSurah >= 0 && detSurah >= 0)
                     {
@@ -2004,7 +2582,10 @@ public class AppDatabase : SQLiteOpenHelper
                                 hist.InferredDirection,
                                 hist.RecitedSurahs);
                             if (!string.IsNullOrWhiteSpace(crossWarn))
+                            {
                                 warningParts.Add(crossWarn);
+                                if (autoReplySeq) autoReplyParts.Add(crossWarn);
+                            }
                         }
                     }
 
@@ -2015,11 +2596,9 @@ public class AppDatabase : SQLiteOpenHelper
         }
 
         string recitationWarning = string.Join("\n", warningParts.Where(w => !string.IsNullOrWhiteSpace(w)));
+        string autoReplyWarning = string.Join("\n", autoReplyParts.Where(w => !string.IsNullOrWhiteSpace(w)));
 
-        bool overrideSheikh = prefs?.GetBoolean("OverrideSheikh", false) ?? false;
-        string fixedSheikh = prefs?.GetString("FixedSheikhName", "")?.Trim() ?? "";
-        if (overrideSheikh && !string.IsNullOrWhiteSpace(fixedSheikh))
-            extracted["شيخ الحلقة"] = fixedSheikh;
+        ApplyFixedFieldValues(prefs, extracted, status);
 
         if (status == "حاضر")
             extracted["السبب"] = "";
@@ -2028,6 +2607,11 @@ public class AppDatabase : SQLiteOpenHelper
             extracted[WarningFieldKey] = recitationWarning;
         else
             extracted.Remove(WarningFieldKey);
+
+        if (!string.IsNullOrWhiteSpace(autoReplyWarning))
+            extracted[AutoReplyWarningFieldKey] = autoReplyWarning;
+        else
+            extracted.Remove(AutoReplyWarningFieldKey);
 
         extracted["التاريخ"] = $"{gregIso} ({hijriText})";
         extracted["اليوم"] = resolvedDayName;
@@ -2047,7 +2631,7 @@ public class AppDatabase : SQLiteOpenHelper
             {
                 foreach (var oldKv in existingToday.Fields)
                 {
-                    if (oldKv.Key == WarningFieldKey) continue;
+                    if (oldKv.Key == WarningFieldKey || oldKv.Key == AutoReplyWarningFieldKey) continue;
                     if (!string.IsNullOrWhiteSpace(oldKv.Value) && oldKv.Value != "لم يُحدد" &&
                         (!extracted.TryGetValue(oldKv.Key, out var newVal) || string.IsNullOrWhiteSpace(newVal)))
                     {
@@ -2119,6 +2703,7 @@ public class AppDatabase : SQLiteOpenHelper
         customFields["الاسم"] = name;
         customFields["التاريخ"] = $"{targetDate} ({hijri})";
         customFields.Remove(WarningFieldKey);
+        customFields.Remove(AutoReplyWarningFieldKey);
         if (newStatus == "حاضر") customFields["السبب"] = "";
 
         int verses = 0;
