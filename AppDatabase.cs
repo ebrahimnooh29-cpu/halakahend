@@ -89,21 +89,65 @@ public class AppDatabase : SQLiteOpenHelper
         "التسميع", "المراجعة الفردية", "المراجعة الجماعية", "التلقين"
     };
 
+    private sealed class BatchStudentHistory
+    {
+        public int LastSurahIdx { get; set; } = -1;
+        public int LastVerse { get; set; } = 0;
+        public List<int> RecentDistinctSurahs { get; } = new(); // من الأقدم إلى الأحدث
+        public HashSet<int> RecitedSurahs { get; } = new();
+
+        public int InferDirection()
+        {
+            int upVotes = 0, downVotes = 0;
+            int n = RecentDistinctSurahs.Count;
+            int start = Math.Max(0, n - 5);
+            for (int i = start + 1; i < n; i++)
+            {
+                int d = RecentDistinctSurahs[i] - RecentDistinctSurahs[i - 1];
+                if (d > 0 && d <= 5) upVotes++;
+                else if (d < 0 && d >= -5) downVotes++;
+            }
+            return upVotes > downVotes ? 1 : (downVotes > upVotes ? -1 : 0);
+        }
+    }
+
+    private static bool _indexesEnsured = false;
     private List<StudentRecord>? _batchStudentsCache;
     private List<string>? _batchFieldsCache;
+    private Dictionary<string, BatchStudentHistory>? _batchHistoryCache;
+    private Dictionary<string, Dictionary<string, AttendanceRecord>>? _batchAttendanceByDateCache;
 
     public AppDatabase(Context context) : base(context, DbName, null, DbVersion) { }
+
+    public override void OnOpen(SQLiteDatabase? db)
+    {
+        base.OnOpen(db);
+        if (db != null && !db.IsReadOnly && !_indexesEnsured)
+        {
+            try
+            {
+                db.ExecSQL("CREATE INDEX IF NOT EXISTS idx_attendance_date ON Attendance(RecordDate)");
+                db.ExecSQL("CREATE INDEX IF NOT EXISTS idx_attendance_key_date ON Attendance(StudentKey, RecordDate DESC)");
+                _indexesEnsured = true;
+            }
+            catch { }
+        }
+    }
 
     public void BeginBatchCache()
     {
         _batchStudentsCache = GetAllStudentsInternal();
         _batchFieldsCache = GetDynamicFieldsInternal();
+        _batchHistoryCache = new Dictionary<string, BatchStudentHistory>();
+        _batchAttendanceByDateCache = new Dictionary<string, Dictionary<string, AttendanceRecord>>();
     }
 
     public void EndBatchCache()
     {
         _batchStudentsCache = null;
         _batchFieldsCache = null;
+        _batchHistoryCache = null;
+        _batchAttendanceByDateCache = null;
     }
 
     public static string CleanPersonDisplayName(string? rawName)
@@ -366,6 +410,13 @@ public class AppDatabase : SQLiteOpenHelper
             values.Put("FieldKey", field);
             db.InsertWithOnConflict("DynamicFields", null, values, Conflict.Ignore);
         }
+
+        try
+        {
+            db.ExecSQL("CREATE INDEX IF NOT EXISTS idx_attendance_date ON Attendance(RecordDate)");
+            db.ExecSQL("CREATE INDEX IF NOT EXISTS idx_attendance_key_date ON Attendance(StudentKey, RecordDate DESC)");
+        }
+        catch { }
     }
 
     public override void OnUpgrade(SQLiteDatabase? db, int oldVersion, int newVersion)
@@ -1082,47 +1133,59 @@ public class AppDatabase : SQLiteOpenHelper
         GetStudentRecitationHistoryInfo(string studentKey, string studentName, string beforeDateIso)
     {
         string targetComp = NormalizePersonCompact(studentName);
+
+        // مسار سريع جداً في الذاكرة أثناء الاستيراد الجماعي (استعلام مفهرس واحد فقط لكل طالب ثم O(1) لبقية بطاقاته)
+        if (_batchHistoryCache != null && !string.IsNullOrEmpty(targetComp))
+        {
+            if (_batchHistoryCache.TryGetValue(targetComp, out var cached))
+                return (cached.LastSurahIdx, cached.LastVerse, cached.InferDirection(), cached.RecitedSurahs);
+
+            var seeded = new BatchStudentHistory();
+            int sPrev = -1, sVerse = 0;
+            var sRecited = new HashSet<int>();
+            var sRecent = new List<int>();
+            using (var cSeed = ReadableDatabase!.RawQuery(
+                "SELECT FieldsJson FROM Attendance WHERE StudentKey = ? AND Status = 'حاضر' AND RecordDate < ? ORDER BY RecordDate DESC, Id DESC LIMIT 20",
+                new[] { studentKey, beforeDateIso }))
+            {
+                while (cSeed != null && cSeed.MoveToNext())
+                    AccumulateHistoryRow(cSeed.GetString(0), ref sPrev, ref sVerse, sRecited, sRecent);
+            }
+            seeded.LastSurahIdx = sPrev;
+            seeded.LastVerse = sVerse;
+            foreach (var sr in sRecited) seeded.RecitedSurahs.Add(sr);
+            for (int i = sRecent.Count - 1; i >= 0; i--)
+                seeded.RecentDistinctSurahs.Add(sRecent[i]);
+
+            _batchHistoryCache[targetComp] = seeded;
+            return (seeded.LastSurahIdx, seeded.LastVerse, seeded.InferDirection(), seeded.RecitedSurahs);
+        }
+
         int prevSurah = -1;
         int prevVerse = 0;
         var recitedSurahs = new HashSet<int>();
         var recentDistinctSurahs = new List<int>(); // من الأحدث إلى الأقدم
 
-        using var c = ReadableDatabase!.RawQuery(
-            "SELECT StudentKey, StudentName, FieldsJson FROM Attendance WHERE Status = 'حاضر' AND RecordDate < ? ORDER BY RecordDate DESC, Id DESC LIMIT 120",
-            new[] { beforeDateIso });
-
-        while (c != null && c.MoveToNext())
+        // استعلام مفهرس مباشرة على StudentKey أولاً (أسرع بعشرات الأضعاف من المسح الكامل)
+        using (var c = ReadableDatabase!.RawQuery(
+            "SELECT FieldsJson FROM Attendance WHERE StudentKey = ? AND Status = 'حاضر' AND RecordDate < ? ORDER BY RecordDate DESC, Id DESC LIMIT 35",
+            new[] { studentKey, beforeDateIso }))
         {
-            string rKey = c.GetString(0) ?? "";
-            string rName = c.GetString(1) ?? "";
-            if (rKey != studentKey && NormalizePersonCompact(rName) != targetComp) continue;
+            while (c != null && c.MoveToNext())
+                AccumulateHistoryRow(c.GetString(0), ref prevSurah, ref prevVerse, recitedSurahs, recentDistinctSurahs);
+        }
 
-            var fields = JsonSerializer.Deserialize<Dictionary<string, string>>(c.GetString(2) ?? "{}") ?? new();
-            if (fields.TryGetValue("التسميع", out var tas) && !string.IsNullOrWhiteSpace(tas) && tas != "لم يُحدد")
+        // احتياطي عند اختلاف StudentKey (مثلاً تغيّر رقم الهاتف)
+        if (prevSurah < 0 && !string.IsNullOrEmpty(targetComp))
+        {
+            using var c2 = ReadableDatabase!.RawQuery(
+                "SELECT StudentName, FieldsJson FROM Attendance WHERE Status = 'حاضر' AND RecordDate < ? ORDER BY RecordDate DESC, Id DESC LIMIT 60",
+                new[] { beforeDateIso });
+            while (c2 != null && c2.MoveToNext())
             {
-                var parsed = QuranParser.ParseQuranEntry(tas, -1, 0, 0, false);
-                if (parsed.LastSurahIndex >= 0)
-                {
-                    if (prevSurah < 0)
-                    {
-                        prevSurah = parsed.LastSurahIndex;
-                        prevVerse = parsed.LastVerse;
-                    }
-
-                    var segs = QuranParser.ExtractVerseSegments(tas);
-                    if (segs.Count > 0)
-                    {
-                        foreach (var sg in segs)
-                            recitedSurahs.Add(sg.SurahIndex);
-                    }
-                    else
-                    {
-                        recitedSurahs.Add(parsed.LastSurahIndex);
-                    }
-
-                    if (recentDistinctSurahs.Count == 0 || recentDistinctSurahs[^1] != parsed.LastSurahIndex)
-                        recentDistinctSurahs.Add(parsed.LastSurahIndex);
-                }
+                if (NormalizePersonCompact(c2.GetString(0) ?? "") != targetComp) continue;
+                AccumulateHistoryRow(c2.GetString(1), ref prevSurah, ref prevVerse, recitedSurahs, recentDistinctSurahs);
+                if (recentDistinctSurahs.Count >= 6) break;
             }
         }
 
@@ -1142,10 +1205,123 @@ public class AppDatabase : SQLiteOpenHelper
         return (prevSurah, prevVerse, direction, recitedSurahs);
     }
 
+    private static void AccumulateHistoryRow(
+        string? fieldsJson,
+        ref int prevSurah,
+        ref int prevVerse,
+        HashSet<int> recitedSurahs,
+        List<int> recentDistinctSurahs)
+    {
+        if (string.IsNullOrWhiteSpace(fieldsJson)) return;
+        Dictionary<string, string>? fields;
+        try { fields = JsonSerializer.Deserialize<Dictionary<string, string>>(fieldsJson); }
+        catch { return; }
+
+        if (fields != null && fields.TryGetValue("التسميع", out var tas) && !string.IsNullOrWhiteSpace(tas) && tas != "لم يُحدد")
+        {
+            var segs = QuranParser.ExtractVerseSegments(tas);
+            if (segs.Count > 0)
+            {
+                var lastSeg = segs[^1];
+                if (prevSurah < 0)
+                {
+                    prevSurah = lastSeg.SurahIndex;
+                    prevVerse = lastSeg.EndVerse;
+                }
+                foreach (var sg in segs)
+                    recitedSurahs.Add(sg.SurahIndex);
+                if (recentDistinctSurahs.Count == 0 || recentDistinctSurahs[^1] != lastSeg.SurahIndex)
+                    recentDistinctSurahs.Add(lastSeg.SurahIndex);
+            }
+            else
+            {
+                var parsed = QuranParser.ParseQuranEntry(tas, -1, 0, 0, false);
+                if (parsed.LastSurahIndex >= 0)
+                {
+                    if (prevSurah < 0)
+                    {
+                        prevSurah = parsed.LastSurahIndex;
+                        prevVerse = parsed.LastVerse;
+                    }
+                    recitedSurahs.Add(parsed.LastSurahIndex);
+                    if (recentDistinctSurahs.Count == 0 || recentDistinctSurahs[^1] != parsed.LastSurahIndex)
+                        recentDistinctSurahs.Add(parsed.LastSurahIndex);
+                }
+            }
+        }
+    }
+
+    private void UpdateBatchHistory(string studentName, int detSurah, int detVerse, string cleanTasmee)
+    {
+        if (_batchHistoryCache == null || detSurah < 0) return;
+        string comp = NormalizePersonCompact(studentName);
+        if (string.IsNullOrEmpty(comp)) return;
+
+        if (!_batchHistoryCache.TryGetValue(comp, out var h))
+        {
+            h = new BatchStudentHistory();
+            _batchHistoryCache[comp] = h;
+        }
+
+        h.LastSurahIdx = detSurah;
+        h.LastVerse = detVerse;
+        h.RecitedSurahs.Add(detSurah);
+        if (h.RecentDistinctSurahs.Count == 0 || h.RecentDistinctSurahs[^1] != detSurah)
+            h.RecentDistinctSurahs.Add(detSurah);
+
+        if (!string.IsNullOrWhiteSpace(cleanTasmee) && (cleanTasmee.Contains('+') || cleanTasmee.Contains("إلى") || cleanTasmee.Contains("الى")))
+        {
+            foreach (var sg in QuranParser.ExtractVerseSegments(cleanTasmee, detSurah, detVerse))
+                h.RecitedSurahs.Add(sg.SurahIndex);
+        }
+    }
+
     public (int SurahIdx, int LastVerse) GetLastRecitationBeforeDate(string studentKey, string studentName, string beforeDateIso)
     {
-        var hist = GetStudentRecitationHistoryInfo(studentKey, studentName, beforeDateIso);
-        return (hist.PrevSurahIdx, hist.PrevLastVerse);
+        // يتوقف فوراً عند أول سجل تسميع صالح بدلاً من فحص عشرات السجلات
+        using (var c = ReadableDatabase!.RawQuery(
+            "SELECT FieldsJson FROM Attendance WHERE StudentKey = ? AND Status = 'حاضر' AND RecordDate < ? ORDER BY RecordDate DESC, Id DESC LIMIT 20",
+            new[] { studentKey, beforeDateIso }))
+        {
+            while (c != null && c.MoveToNext())
+            {
+                var found = TryExtractLastFromJson(c.GetString(0));
+                if (found.SurahIdx >= 0) return found;
+            }
+        }
+
+        string targetComp = NormalizePersonCompact(studentName);
+        if (!string.IsNullOrEmpty(targetComp))
+        {
+            using var c2 = ReadableDatabase!.RawQuery(
+                "SELECT StudentName, FieldsJson FROM Attendance WHERE Status = 'حاضر' AND RecordDate < ? ORDER BY RecordDate DESC, Id DESC LIMIT 40",
+                new[] { beforeDateIso });
+            while (c2 != null && c2.MoveToNext())
+            {
+                if (NormalizePersonCompact(c2.GetString(0) ?? "") != targetComp) continue;
+                var found = TryExtractLastFromJson(c2.GetString(1));
+                if (found.SurahIdx >= 0) return found;
+            }
+        }
+
+        return (-1, 0);
+    }
+
+    private static (int SurahIdx, int LastVerse) TryExtractLastFromJson(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return (-1, 0);
+        try
+        {
+            var fields = JsonSerializer.Deserialize<Dictionary<string, string>>(json);
+            if (fields != null && fields.TryGetValue("التسميع", out var tas) && !string.IsNullOrWhiteSpace(tas) && tas != "لم يُحدد")
+            {
+                var parsed = QuranParser.ParseQuranEntry(tas, -1, 0, 0, false);
+                if (parsed.LastSurahIndex >= 0)
+                    return (parsed.LastSurahIndex, parsed.LastVerse);
+            }
+        }
+        catch { }
+        return (-1, 0);
     }
 
     public void RecalculateStudentProgress(string studentKey, string studentName)
@@ -1831,6 +2007,9 @@ public class AppDatabase : SQLiteOpenHelper
                                 warningParts.Add(crossWarn);
                         }
                     }
+
+                    if (detSurah >= 0)
+                        UpdateBatchHistory(displayName, detSurah, detVerse, cleanVal);
                 }
             }
         }
@@ -1903,6 +2082,27 @@ public class AppDatabase : SQLiteOpenHelper
         values.Put("RecitedVerses", recitedVerses);
 
         WritableDatabase!.InsertWithOnConflict("Attendance", null, values, Conflict.Replace);
+
+        if (_batchAttendanceByDateCache != null)
+        {
+            if (!_batchAttendanceByDateCache.TryGetValue(dateIso, out var dayMap))
+            {
+                dayMap = new Dictionary<string, AttendanceRecord>();
+                _batchAttendanceByDateCache[dateIso] = dayMap;
+            }
+            dayMap[studentKey] = new AttendanceRecord
+            {
+                StudentKey = studentKey,
+                StudentPhone = phone,
+                StudentName = name,
+                Status = status,
+                RecordDate = dateIso,
+                HijriDate = hijriDate,
+                RecordTime = timeStr,
+                RecitedVerses = recitedVerses,
+                Fields = new Dictionary<string, string>(fields)
+            };
+        }
     }
 
     public void ManualUpdateAttendance(string studentKey, string phone, string name, string targetDate,
@@ -1931,6 +2131,9 @@ public class AppDatabase : SQLiteOpenHelper
 
     public Dictionary<string, AttendanceRecord> GetAttendanceByDate(string targetDate)
     {
+        if (_batchAttendanceByDateCache != null && _batchAttendanceByDateCache.TryGetValue(targetDate, out var cachedDay))
+            return cachedDay;
+
         var result = new Dictionary<string, AttendanceRecord>();
         using var c = ReadableDatabase!.RawQuery(
             "SELECT StudentKey, StudentPhone, StudentName, Status, RecordDate, HijriDate, RecordTime, FieldsJson, RecitedVerses FROM Attendance WHERE RecordDate = ?",
@@ -1953,6 +2156,10 @@ public class AppDatabase : SQLiteOpenHelper
             };
             result[key] = rec;
         }
+
+        if (_batchAttendanceByDateCache != null)
+            _batchAttendanceByDateCache[targetDate] = result;
+
         return result;
     }
 
@@ -2187,29 +2394,45 @@ public static class ContactsHelper
         return map.Values.OrderBy(x => x.Name).ToList();
     }
 
+    private static readonly object ContactsCacheLock = new();
+    private static Dictionary<string, string>? _normNameToPhoneCache;
+    private static long _contactsCacheLoadedMs = 0;
+
     public static string? FindPhoneByContactName(Context ctx, string contactName)
     {
         if (!HasPermission(ctx) || string.IsNullOrWhiteSpace(contactName)) return null;
         string targetNorm = AppDatabase.NormalizePersonName(contactName);
         if (string.IsNullOrEmpty(targetNorm)) return null;
 
-        try
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        Dictionary<string, string> cache;
+        lock (ContactsCacheLock)
         {
-            using var cursor = ctx.ContentResolver?.Query(
-                ContactsContract.CommonDataKinds.Phone.ContentUri!,
-                new[] { "display_name", "data1" },
-                null, null, null);
-
-            while (cursor != null && cursor.MoveToNext())
+            if (_normNameToPhoneCache == null || (nowMs - _contactsCacheLoadedMs) > 5 * 60 * 1000L)
             {
-                if (AppDatabase.NormalizePersonName(cursor.GetString(0)) == targetNorm)
+                var fresh = new Dictionary<string, string>();
+                try
                 {
-                    string phone = ArabicHelper.CleanPhone(cursor.GetString(1));
-                    if (phone.Length >= 7) return phone;
+                    using var cursor = ctx.ContentResolver?.Query(
+                        ContactsContract.CommonDataKinds.Phone.ContentUri!,
+                        new[] { "display_name", "data1" },
+                        null, null, null);
+
+                    while (cursor != null && cursor.MoveToNext())
+                    {
+                        string norm = AppDatabase.NormalizePersonName(cursor.GetString(0));
+                        string phone = ArabicHelper.CleanPhone(cursor.GetString(1));
+                        if (!string.IsNullOrEmpty(norm) && phone.Length >= 7 && !fresh.ContainsKey(norm))
+                            fresh[norm] = phone;
+                    }
                 }
+                catch { }
+                _normNameToPhoneCache = fresh;
+                _contactsCacheLoadedMs = nowMs;
             }
+            cache = _normNameToPhoneCache;
         }
-        catch { }
-        return null;
+
+        return cache.TryGetValue(targetNorm, out var found) ? found : null;
     }
 }
