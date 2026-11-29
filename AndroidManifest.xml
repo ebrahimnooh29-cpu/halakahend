@@ -7,10 +7,9 @@
   <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
 
   <application android:allowBackup="true"
-               android:label="محضر الحلقة المتكامل"
-               android:icon="@drawable/appicon"
-               android:roundIcon="@drawable/appicon"
+               android:label="محضر الحلقة"
+               android:icon="@mipmap/ic_launcher"
+               android:roundIcon="@mipmap/ic_launcher"
                android:supportsRtl="true"
                android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
-
 </manifest>
