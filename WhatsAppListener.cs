@@ -71,9 +71,20 @@ public class WhatsAppListener : NotificationListenerService
         string status,
         Dictionary<string, string> processedFields)
     {
-        if (prefs == null || !prefs.GetBoolean("AutoReplyRecitationErrors", false)) return;
-        if (status != "حاضر" || string.IsNullOrWhiteSpace(studentName)) return;
-        if (!processedFields.TryGetValue(AppDatabase.WarningFieldKey, out var warning) || string.IsNullOrWhiteSpace(warning))
+        if (prefs == null || status != "حاضر" || string.IsNullOrWhiteSpace(studentName)) return;
+
+        bool autoReplyGeneral = prefs.GetBoolean("AutoReplyRecitationErrors", false);
+        bool autoReplySeq = prefs.GetBoolean("DevCheckSurahSequence", true) &&
+                            prefs.GetBoolean("AutoReplySurahSequence", false);
+        if (!autoReplyGeneral && !autoReplySeq) return;
+
+        string warning = "";
+        if (processedFields.TryGetValue(AppDatabase.AutoReplyWarningFieldKey, out var eligibleWarn))
+            warning = eligibleWarn ?? "";
+        else if (autoReplyGeneral && processedFields.TryGetValue(AppDatabase.WarningFieldKey, out var fallbackWarn))
+            warning = fallbackWarn ?? "";
+
+        if (string.IsNullOrWhiteSpace(warning))
             return;
 
         string replyKey = $"{AppDatabase.NormalizePersonCompact(studentName)}|{ArabicHelper.NormalizeCompact(warning)}";
