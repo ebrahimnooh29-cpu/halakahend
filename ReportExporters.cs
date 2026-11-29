@@ -150,7 +150,10 @@ public static class ExcelImporter
             var prefs = ctx.GetSharedPreferences("HalaqaPrefs", FileCreationMode.Private);
             bool overrideSheikh = prefs?.GetBoolean("OverrideSheikh", false) ?? false;
             string fixedSheikh = prefs?.GetString("FixedSheikhName", "")?.Trim() ?? "";
-            int formatStyle = prefs?.GetInt("RecitationFormatStyle", 0) ?? 0;
+            int formatStyle = AppDatabase.GetRecitationFormatStyle(prefs);
+            int printMode = AppDatabase.GetRecitationPrintMode(prefs);
+            string customTemplate = AppDatabase.GetRecitationCustomTemplate(prefs);
+            var formattedFields = AppDatabase.GetFormattedQuranFields(prefs);
 
             int stCount = 0, recCount = 0;
 
@@ -171,7 +174,7 @@ public static class ExcelImporter
                     if (idxStatus >= 0)
                     {
                         string status = idxStatus < row.Count ? ArabicHelper.StripDecorations(row[idxStatus]) : "";
-                        if (string.IsNullOrWhiteSpace(status) || status == "غائب") continue;
+                        if (string.IsNullOrWhiteSpace(status) || status == "غائب" || status == "-") continue;
 
                         string recDate = fileDate;
                         if (idxDate >= 0 && idxDate < row.Count && !string.IsNullOrWhiteSpace(row[idxDate]))
@@ -194,8 +197,9 @@ public static class ExcelImporter
                             {
                                 if (!string.IsNullOrEmpty(val))
                                 {
-                                    var parsed = QuranParser.ParseQuranEntry(val, -1, 0, formatStyle, false);
-                                    val = parsed.FormattedText;
+                                    var parsed = QuranParser.ParseQuranEntry(val, -1, 0, formatStyle, false, printMode, customTemplate);
+                                    if (formattedFields.Contains(h))
+                                        val = parsed.FormattedText;
                                     if (h == "التسميع") verses = parsed.VerseCount;
                                 }
                             }
@@ -764,12 +768,14 @@ public static class IndividualStudentReportBuilder
     {
         var offDays = AppDatabase.GetOffDays(prefs);
         var activeDates = db.GetActiveDatesInRange(startIso, endIso, offDays, prefs);
-                bool countFromFirst = prefs?.GetBoolean("CountAbsenceFromFirstAttendance", false) ?? false;
-        if (countFromFirst)
+
+        int absenceMode = AppDatabase.GetAbsenceStartMode(prefs);
+        if (absenceMode > 0)
         {
             string firstDate = db.GetStudentFirstAttendanceDate(st);
-            if (!string.IsNullOrEmpty(firstDate))
-                activeDates = activeDates.Where(d => string.CompareOrdinal(d, firstDate) >= 0).ToList();
+            string effStart = AppDatabase.ResolveStudentEffectiveStartDate(st, firstDate, absenceMode);
+            if (!string.IsNullOrEmpty(effStart))
+                activeDates = activeDates.Where(d => string.CompareOrdinal(d, effStart) >= 0).ToList();
         }
 
         var records = db.GetStudentAttendanceInRange(st, startIso, endIso)
@@ -783,7 +789,6 @@ public static class IndividualStudentReportBuilder
                 recByDate[r.RecordDate] = r;
         }
 
-        // دمج أيام الحلقة الفعلية مع أي سجلات إضافية للطالب في نفس الفترة
         var timelineDates = new List<string>(activeDates);
         var seenDates = new HashSet<string>(activeDates);
         foreach (var r in records)
@@ -797,11 +802,15 @@ public static class IndividualStudentReportBuilder
         }
         timelineDates.Sort(StringComparer.Ordinal);
 
+        int formatStyle = AppDatabase.GetRecitationFormatStyle(prefs);
+        int printMode = AppDatabase.GetRecitationPrintMode(prefs);
+        string customTemplate = AppDatabase.GetRecitationCustomTemplate(prefs);
+
         int present = 0;
         int excused = 0;
         int absent = 0;
-        string firstTasmee = "-";
-        string lastTasmee = "-";
+        string rawFirstTasmee = "";
+        string rawLastTasmee = "";
 
         var timeline = new List<(string DateIso, string DayName, string Status, AttendanceRecord? Record)>();
 
@@ -822,8 +831,8 @@ public static class IndividualStudentReportBuilder
                         tasVal != "لم يُحدد")
                     {
                         string cleanTas = tasVal.Trim();
-                        if (firstTasmee == "-") firstTasmee = cleanTas;
-                        lastTasmee = cleanTas;
+                        if (string.IsNullOrEmpty(rawFirstTasmee)) rawFirstTasmee = cleanTas;
+                        rawLastTasmee = cleanTas;
                     }
                 }
                 else if (normStatus == "غائب بعذر")
@@ -843,6 +852,9 @@ public static class IndividualStudentReportBuilder
                 timeline.Add((d, dayName, "غائب", null));
             }
         }
+
+        string firstTasmee = QuranParser.ExtractBoundaryRecitation(rawFirstTasmee, wantLast: false, formatStyle, printMode, customTemplate);
+        string lastTasmee = QuranParser.ExtractBoundaryRecitation(rawLastTasmee, wantLast: true, formatStyle, printMode, customTemplate);
 
         int totalDays = timelineDates.Count;
         int rate = totalDays > 0 ? (int)Math.Round(present * 100.0 / totalDays) : 0;
