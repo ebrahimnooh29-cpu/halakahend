@@ -385,14 +385,58 @@ public class MainActivity : Activity
         }
     }
 
+    private AlertDialog ShowLoadingDialog(string message)
+    {
+        var box = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        box.SetGravity(GravityFlags.CenterVertical);
+        box.SetPadding(Dp(20), Dp(18), Dp(20), Dp(18));
+
+        var pb = new ProgressBar(this) { Indeterminate = true };
+        var tv = new TextView(this) { Text = message, TextSize = 14 };
+        tv.SetTextColor(Color.ParseColor(ColText));
+        tv.SetPadding(Dp(14), 0, Dp(14), 0);
+
+        box.AddView(pb);
+        box.AddView(tv);
+
+        var dlg = NewDialog()
+            .SetView(box)
+            .SetCancelable(false)
+            .Create();
+        dlg.Show();
+        return dlg;
+    }
+
     private void ProcessSelectedImportFile(Android.Net.Uri fileUri)
     {
-        ShowToast("⏳ جاري قراءة وتحليل الملف...", ToastLength.Short);
+        var loading = ShowLoadingDialog("⏳ جاري قراءة وتحليل الملف...");
         Task.Run(() =>
         {
-            var payload = ExcelImporter.AnalyzeUriForImport(this, _db, fileUri, _selectedDate);
+            ExcelImporter.PreparedImportPayload? payload = null;
+            Exception? error = null;
+            try
+            {
+                payload = ExcelImporter.AnalyzeUriForImport(this, _db, fileUri, _selectedDate);
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+            }
+
             RunOnUiThread(() =>
             {
+                try { loading.Dismiss(); } catch { }
+
+                if (error != null || payload == null)
+                {
+                    NewDialog()
+                        .SetTitle("⚠️ تعذر تحليل الملف")
+                        .SetMessage(error?.Message ?? "حدث خطأ غير متوقع أثناء قراءة الملف.")
+                        .SetPositiveButton("حسناً", (s, e) => { })
+                        .Show();
+                    return;
+                }
+
                 if (payload.IsHandledDirectly)
                 {
                     RefreshCurrentTab();
@@ -512,18 +556,44 @@ public class MainActivity : Activity
         List<WhatsAppChatImporter.ExtractedChatCard> waCards,
         List<UnregisteredCandidate> studentsToAdd)
     {
-        ShowToast($"⏳ جاري استيراد {waCards.Count} بطاقة مرتّبة زمنياً...", ToastLength.Short);
+        var loading = ShowLoadingDialog($"⏳ جاري استيراد {waCards.Count} بطاقة...");
         Task.Run(() =>
         {
-            var (_, _, _, summaryMsg) = WhatsAppChatImporter.ImportCardsBatch(this, _db, waCards, studentsToAdd);
+            string summaryMsg = "";
+            Exception? error = null;
+            try
+            {
+                var (_, _, _, msg) = WhatsAppChatImporter.ImportCardsBatch(this, _db, waCards, studentsToAdd);
+                summaryMsg = msg;
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+            }
+
             RunOnUiThread(() =>
             {
+                try { loading.Dismiss(); } catch { }
                 RefreshCurrentTab();
-                NewDialog()
-                    .SetTitle("نتيجة استيراد المحادثة")
-                    .SetMessage(summaryMsg)
-                    .SetPositiveButton("حسناً", (s, e) => { })
-                    .Show();
+
+                if (error != null)
+                {
+                    NewDialog()
+                        .SetTitle("⚠️ خطأ أثناء استيراد المحادثة")
+                        .SetMessage($"{error.Message}
+
+{error.GetType().Name}")
+                        .SetPositiveButton("حسناً", (s, e) => { })
+                        .Show();
+                }
+                else
+                {
+                    NewDialog()
+                        .SetTitle("نتيجة استيراد المحادثة")
+                        .SetMessage(summaryMsg)
+                        .SetPositiveButton("حسناً", (s, e) => { })
+                        .Show();
+                }
             });
         });
     }
