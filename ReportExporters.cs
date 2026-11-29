@@ -69,37 +69,50 @@ public static class ExcelImporter
                 return new PreparedImportPayload { IsHandledDirectly = true, DirectMessage = msg };
             }
 
-            string rawText;
-            using (var combined = new MemoryStream())
-            {
-                combined.Write(headerPeek, 0, peekRead);
-                rawStream.CopyTo(combined);
-                combined.Position = 0;
-                using var reader = new StreamReader(combined, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-                rawText = reader.ReadToEnd();
-            }
+            using var combined = new MemoryStream();
+            combined.Write(headerPeek, 0, peekRead);
+            rawStream.CopyTo(combined);
+            combined.Position = 0;
 
-            if (WhatsAppChatImporter.IsWhatsAppChatText(rawText))
+            // فحص أول 16 كيلوبايت فقط لمعرفة إن كان ملف محادثة واتساب دون مضاعفة حجم الملف في الذاكرة
+            int sampleLen = (int)Math.Min(combined.Length, 16384L);
+            byte[] sampleBuf = new byte[sampleLen];
+            int sampleRead = combined.Read(sampleBuf, 0, sampleLen);
+            string sampleText = Encoding.UTF8.GetString(sampleBuf, 0, sampleRead).TrimStart('﻿');
+            combined.Position = 0;
+
+            if (WhatsAppChatImporter.IsWhatsAppChatText(sampleText))
             {
-                using var chatMs = new MemoryStream(Encoding.UTF8.GetBytes(rawText));
-                var chatAnalysis = WhatsAppChatImporter.AnalyzeStream(chatMs, ctx, db);
-                if (!chatAnalysis.Success)
+                db.BeginBatchCache();
+                try
                 {
+                    var chatAnalysis = WhatsAppChatImporter.AnalyzeStream(combined, ctx, db);
+                    if (!chatAnalysis.Success)
+                    {
+                        return new PreparedImportPayload
+                        {
+                            IsHandledDirectly = true,
+                            DirectMessage = chatAnalysis.ErrorMessage
+                        };
+                    }
+
                     return new PreparedImportPayload
                     {
-                        IsHandledDirectly = true,
-                        DirectMessage = chatAnalysis.ErrorMessage
+                        IsHandledDirectly = false,
+                        IsWhatsAppChat = true,
+                        WaCards = chatAnalysis.Cards,
+                        UnregisteredStudents = chatAnalysis.UnregisteredStudents
                     };
                 }
-
-                return new PreparedImportPayload
+                finally
                 {
-                    IsHandledDirectly = false,
-                    IsWhatsAppChat = true,
-                    WaCards = chatAnalysis.Cards,
-                    UnregisteredStudents = chatAnalysis.UnregisteredStudents
-                };
+                    db.EndBatchCache();
+                }
             }
+
+            string rawText;
+            using (var reader = new StreamReader(combined, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+                rawText = reader.ReadToEnd();
 
             var (_, _, csvMsg) = ImportXlsxOrCsvBytes(ctx, db, uri, null, rawText, fallbackDateIso);
             return new PreparedImportPayload { IsHandledDirectly = true, DirectMessage = csvMsg };
