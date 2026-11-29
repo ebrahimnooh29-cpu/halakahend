@@ -500,7 +500,7 @@ public static class ArabicHelper
 }
 
 // ============================================================
-// 2. محرك القرآن الكريم المتقدم (114 سورة + الأوجه والصفحات + الآيات الفريدة)
+// 2. محرك القرآن الكريم المتقدم (114 سورة + الأوجه والصفحات + الصيغ الموحدة + الفحص الذكي)
 // ============================================================
 public readonly record struct VerseSegment(int SurahIndex, int StartVerse, int EndVerse);
 
@@ -572,7 +572,9 @@ public static class QuranParser
         if (string.IsNullOrWhiteSpace(clean)) return false;
 
         string norm = ArabicHelper.Normalize(clean);
-        if (norm.Length <= 1 || NonQuranValues.Contains(norm) ||
+        if (norm.Length <= 1 ||
+            Regex.IsMatch(norm, @"^[\p{P}\p{S}\s]+$") ||
+            NonQuranValues.Contains(norm) ||
             norm.StartsWith("لا يوجد") || norm.StartsWith("لايوجد") ||
             norm.StartsWith("ما تيسر") || norm.StartsWith("ماتيسر") ||
             norm.StartsWith("ما حفظ"))
@@ -584,10 +586,10 @@ public static class QuranParser
         if (parsed.VerseCount > 0) return false;
 
         bool hasSurahOrPartKeyword = Regex.IsMatch(norm,
-            @"\b(سوره|سور|جزء|جز|اجزاء|حزب|احزاب|ربع|ارباع|نصف|ثمن|وجه|وجهين|اوجه|صفحه|صفحتين|صفحات|ايه|ايات|كامله|كامل|تكمله|بقيه|اواخر|خواتيم)\b");
+            @"\b(?:ال)?(سوره|سور|جزء|جز|اجزاء|حزب|احزاب|ربع|ارباع|نصف|ثمن|وجه|وجهين|اوجه|صفحه|صفحتين|صفحات|ايه|ايات|كامله|كامل|تكمله|بقيه|اواخر|خواتيم)\b");
         if (hasSurahOrPartKeyword)
         {
-            if (Regex.IsMatch(norm, @"\b(سوره|سور)\b"))
+            if (Regex.IsMatch(norm, @"\b(?:ال)?(سوره|سور)\b"))
             {
                 var (_, foundS) = TokenizeAndFindSurahs(clean, -1);
                 if (foundS.Count == 0) return true;
@@ -609,16 +611,56 @@ public static class QuranParser
         return $"{name} (آية {lastVerse})";
     }
 
-    public static string FormatSurahRange(int surahIdx, int startV, int endV, string rawPortion, int formatStyle)
+    /// <summary>
+    /// تنسيق سورة ونطاق آياتها أو أوجهها حسب الصيغة الموحدة ونمط الطباعة (0: آيات | 1: سور | 2: أوجه) والقالب المخصص.
+    /// </summary>
+    public static string FormatSurahRange(
+        int surahIdx,
+        int startV,
+        int endV,
+        string rawPortion,
+        int formatStyle,
+        int printMode = 0,
+        string customTemplate = "")
     {
         if (surahIdx < 0 || surahIdx >= Surahs.Length) return rawPortion ?? "";
         string surahName = Surahs[surahIdx];
         int maxV = VerseCounts[surahIdx];
 
+        // نمط الطباعة كسور فقط
+        if (printMode == 1)
+            return surahName;
+
         if (startV > 0 && endV >= startV)
         {
             startV = Math.Clamp(startV, 1, maxV);
             endV = Math.Clamp(endV, startV, maxV);
+
+            // نمط الطباعة كأوجه
+            if (printMode == 2)
+            {
+                var (fStart, fEnd) = TryGetSurahFaceRange(surahIdx, startV, endV);
+                if (fStart > 0 && fEnd >= fStart)
+                {
+                    if (fStart == fEnd)
+                        return formatStyle == 0 ? $"{surahName} الوجه {fStart}" : $"{surahName} (الوجه {fStart})";
+
+                    if (!string.IsNullOrWhiteSpace(customTemplate) && customTemplate.Contains("{السورة}"))
+                    {
+                        return customTemplate
+                            .Replace("{السورة}", surahName)
+                            .Replace("{البداية}", $"الوجه {fStart}")
+                            .Replace("{النهاية}", $"الوجه {fEnd}");
+                    }
+
+                    return formatStyle switch
+                    {
+                        1 => $"{surahName} (من الوجه {fStart} إلى {fEnd})",
+                        2 => $"{surahName} (الوجه {fStart} - {fEnd})",
+                        _ => $"{surahName} الوجه {fStart} إلى {fEnd}"
+                    };
+                }
+            }
 
             if (startV == 1 && endV == maxV)
                 return formatStyle == 0 ? $"{surahName} كاملة" : $"{surahName} (كاملة)";
@@ -627,6 +669,16 @@ public static class QuranParser
                 return formatStyle == 0 ? $"{surahName} آية {startV}" : $"{surahName} (آية {startV})";
 
             bool toEnd = (endV == maxV);
+            string endLabel = toEnd ? "آخرها" : endV.ToString(CultureInfo.InvariantCulture);
+
+            if (!string.IsNullOrWhiteSpace(customTemplate) && customTemplate.Contains("{السورة}"))
+            {
+                return customTemplate
+                    .Replace("{السورة}", surahName)
+                    .Replace("{البداية}", startV.ToString(CultureInfo.InvariantCulture))
+                    .Replace("{النهاية}", endLabel);
+            }
+
             return formatStyle switch
             {
                 1 => toEnd ? $"{surahName} (من {startV} إلى آخرها)" : $"{surahName} (من {startV} إلى {endV})",
@@ -641,14 +693,55 @@ public static class QuranParser
         return surahName;
     }
 
-    private static (int StartV, int EndV) TryResolveSurahFace(int surahIdx, int faceIndexZeroBased, int faceCount, bool fromEnd, int prevLastVerse)
+    /// <summary>
+    /// استخراج أول سورة أو آخر سورة فقط من نص التسميع لعرضها في عمودي (بداية التسميع) و(نهاية التسميع).
+    /// </summary>
+    public static string ExtractBoundaryRecitation(
+        string? rawText,
+        bool wantLast,
+        int formatStyle = 0,
+        int printMode = 0,
+        string customTemplate = "")
     {
+        if (string.IsNullOrWhiteSpace(rawText)) return "-";
+        string clean = StripTrailingSummaryTag(rawText).Trim();
+        if (string.IsNullOrWhiteSpace(clean) || clean == "لم يُحدد" || clean == "-") return "-";
+
+        var segs = ExtractVerseSegments(clean);
+        if (segs.Count > 0)
+        {
+            var chosen = wantLast ? segs[^1] : segs[0];
+            if (chosen.SurahIndex >= 0 && chosen.SurahIndex < Surahs.Length)
+            {
+                int maxV = VerseCounts[chosen.SurahIndex];
+                if (chosen.StartVerse <= 1 && chosen.EndVerse >= maxV)
+                    return Surahs[chosen.SurahIndex];
+
+                return FormatSurahRange(
+                    chosen.SurahIndex,
+                    chosen.StartVerse,
+                    chosen.EndVerse,
+                    "",
+                    formatStyle,
+                    printMode,
+                    customTemplate);
+            }
+        }
+
+        var parts = clean.Split(" + ", StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length > 1)
+            return (wantLast ? parts[^1] : parts[0]).Trim();
+
+        return clean;
+    }
+
+    private static List<(int StartV, int EndV)> GetSurahPageSpans(int surahIdx)
+    {
+        var surahPages = new List<(int StartV, int EndV)>();
         if (MushafPageStarts.Length < 604 || surahIdx < 0 || surahIdx >= VerseCounts.Length)
-            return (0, 0);
+            return surahPages;
 
         int maxV = VerseCounts[surahIdx];
-        var surahPages = new List<(int StartV, int EndV)>();
-
         for (int p = 0; p < MushafPageStarts.Length; p++)
         {
             var cur = MushafPageStarts[p];
@@ -666,9 +759,32 @@ public static class QuranParser
             if (sV <= maxV && eV >= sV)
                 surahPages.Add((sV, Math.Min(eV, maxV)));
         }
+        return surahPages;
+    }
 
+    private static (int FaceStartOneBased, int FaceEndOneBased) TryGetSurahFaceRange(int surahIdx, int startV, int endV)
+    {
+        var spans = GetSurahPageSpans(surahIdx);
+        if (spans.Count == 0) return (0, 0);
+
+        int fStart = -1, fEnd = -1;
+        for (int i = 0; i < spans.Count; i++)
+        {
+            if (fStart == -1 && spans[i].EndV >= startV)
+                fStart = i + 1;
+            if (spans[i].StartV <= endV)
+                fEnd = i + 1;
+        }
+        if (fStart <= 0 || fEnd < fStart) return (0, 0);
+        return (fStart, fEnd);
+    }
+
+    private static (int StartV, int EndV) TryResolveSurahFace(int surahIdx, int faceIndexZeroBased, int faceCount, bool fromEnd, int prevLastVerse)
+    {
+        var surahPages = GetSurahPageSpans(surahIdx);
         if (surahPages.Count == 0) return (0, 0);
 
+        int maxV = VerseCounts[surahIdx];
         int startIdx;
         if (fromEnd)
             startIdx = Math.Max(0, surahPages.Count - faceCount);
@@ -690,11 +806,38 @@ public static class QuranParser
         return (finalStart, surahPages[endIdx].EndV);
     }
 
-    public static (string FormattedText, int LastSurahIndex, int LastVerse, int VerseCount) TryParseAbsoluteMushafPage(
-        string normRaw, int formatStyle)
+    private static List<VerseSegment> BuildSegmentsFromMushafPages(int pStart, int pEnd)
     {
-        var mRange = Regex.Match(normRaw, @"(?:من\s*)?(?:صفحه|صفحات)\s*(\d{1,3})\s*(?:الي|الا|حتي|-|–|—)\s*(?:صفحه\s*)?(\d{1,3})\b");
-        var mSingle = Regex.Match(normRaw, @"\b(?:صفحه)\s*(\d{1,3})\b");
+        var segs = new List<VerseSegment>();
+        if (MushafPageStarts.Length < 604 || pStart < 1 || pEnd > 604 || pStart > pEnd)
+            return segs;
+
+        var startAnchor = MushafPageStarts[pStart - 1];
+        var nextAfterEnd = (pEnd < 604) ? MushafPageStarts[pEnd] : (SurahIdx: 114, Verse: 1);
+
+        int lastSurah = (nextAfterEnd.Verse == 1) ? nextAfterEnd.SurahIdx - 1 : nextAfterEnd.SurahIdx;
+        int lastVerse = (nextAfterEnd.Verse == 1)
+            ? VerseCounts[Math.Clamp(lastSurah, 0, 113)]
+            : Math.Max(1, nextAfterEnd.Verse - 1);
+
+        if (lastSurah < startAnchor.SurahIdx) return segs;
+
+        for (int s = startAnchor.SurahIdx; s <= lastSurah && s < Surahs.Length; s++)
+        {
+            int sv = (s == startAnchor.SurahIdx) ? startAnchor.Verse : 1;
+            int ev = (s == lastSurah) ? Math.Min(lastVerse, VerseCounts[s]) : VerseCounts[s];
+            if (sv <= ev)
+                segs.Add(new VerseSegment(s, sv, ev));
+        }
+
+        return segs;
+    }
+
+    public static (string FormattedText, int LastSurahIndex, int LastVerse, int VerseCount, List<VerseSegment> Segments) TryParseAbsoluteMushafPage(
+        string normRaw, int formatStyle, int printMode = 0, string customTemplate = "")
+    {
+        var mRange = Regex.Match(normRaw, @"(?:من\s*)?(?:ال)?(?:صفحه|صفحات|وجه|اوجه)\s*(\d{1,3})\s*(?:الي|الا|حتي|-|–|—|~|(?:[»«]\s*)+)\s*(?:ال)?(?:صفحه|وجه)?\s*(\d{1,3})\b");
+        var mSingle = Regex.Match(normRaw, @"\b(?:ال)?(?:صفحه|وجه)\s*(\d{1,3})\b");
 
         int pStart = 0, pEnd = 0;
         if (mRange.Success)
@@ -708,32 +851,26 @@ public static class QuranParser
             pStart = pEnd = int.Parse(mSingle.Groups[1].Value, CultureInfo.InvariantCulture);
         }
         else
-            return ("", -1, 0, 0);
+            return ("", -1, 0, 0, new List<VerseSegment>());
 
-        if (pStart < 1 || pEnd > 604) return ("", -1, 0, 0);
+        if (pStart < 1 || pEnd > 604) return ("", -1, 0, 0, new List<VerseSegment>());
 
         if (MushafPageStarts.Length >= 604)
         {
-            var cur = MushafPageStarts[pStart - 1];
-            var next = (pEnd < 604) ? MushafPageStarts[pEnd] : (SurahIdx: 114, Verse: 1);
-
-            if (cur.SurahIdx == next.SurahIdx && next.Verse > cur.Verse)
+            var segs = BuildSegmentsFromMushafPages(pStart, pEnd);
+            if (segs.Count > 0)
             {
-                int eV = next.Verse - 1;
-                string fmt = FormatSurahRange(cur.SurahIdx, cur.Verse, eV, "", formatStyle);
-                return (fmt, cur.SurahIdx, eV, eV - cur.Verse + 1);
+                int totalVerses = segs.Sum(sg => Math.Max(0, sg.EndVerse - sg.StartVerse + 1));
+                var last = segs[^1];
+                var formattedParts = segs
+                    .Select(sg => FormatSurahRange(sg.SurahIndex, sg.StartVerse, sg.EndVerse, "", formatStyle, printMode, customTemplate))
+                    .ToList();
+                return (string.Join(" + ", formattedParts), last.SurahIndex, last.EndVerse, totalVerses, segs);
             }
-
-            int lastS = (next.Verse == 1) ? next.SurahIdx - 1 : next.SurahIdx;
-            int lastV = (next.Verse == 1) ? VerseCounts[Math.Clamp(lastS, 0, 113)] : next.Verse - 1;
-            string rangeText = (pStart == pEnd)
-                ? $"صفحة {pStart} ({Surahs[cur.SurahIdx]})"
-                : $"صفحات {pStart} إلى {pEnd} ({Surahs[cur.SurahIdx]} - {Surahs[lastS]})";
-            return (rangeText, lastS, lastV, 0);
         }
 
         string fallback = (pStart == pEnd) ? $"صفحة {pStart}" : $"صفحات {pStart} إلى {pEnd}";
-        return (fallback, -1, 0, 0);
+        return (fallback, -1, 0, 0, new List<VerseSegment>());
     }
 
     private static int ParseOrdinalZeroBased(string ord)
@@ -867,14 +1004,12 @@ public static class QuranParser
         if (string.IsNullOrEmpty(token) || StopWords.Contains(token) || StopWords.Contains(StripAl(token)))
             return -1;
 
-        // فك حرف العطف "و" عن السور القصيرة مثل: وص، وق، وطه، ويس
         if (token.StartsWith("و") && token.Length is 2 or 3)
         {
             int shortMatch = MatchSingleCandidate(token.Substring(1), lastSurahIndex, false);
             if (shortMatch != -1) return shortMatch;
         }
 
-        // معالجة حذف الألف بعد الواو: ولناس، ولفلق، ولإخلاص، ولكافرون، ولشرح...
         if (token.StartsWith("ول") && token.Length >= 4)
         {
             string asAl = "ال" + token.Substring(2);
@@ -989,7 +1124,7 @@ public static class QuranParser
             if (i > 0)
             {
                 string prevNorm = ArabicHelper.Normalize(tokens[i - 1]);
-                if (prevNorm == "جزء" || prevNorm == "جز")
+                if (prevNorm == "جزء" || prevNorm == "جز" || prevNorm == "الجزء")
                     continue;
             }
 
@@ -1033,6 +1168,44 @@ public static class QuranParser
         int maxV = (surahIdx >= 0 && surahIdx < VerseCounts.Length) ? VerseCounts[surahIdx] : 300;
         string norm = ArabicHelper.Normalize(segment);
 
+        // 1. أولاً: نطاق الأوجه/الصفحات داخل سورة (مثل: من الوجه 1 إلى 3، صفحة 2 إلى 4، الوجه الأول إلى الثالث)
+        // يُفحص قبل نطاق الآيات حتى لا تُفسّر الأرقام كآيات 1 إلى 3!
+        var faceRangeNum = Regex.Match(norm,
+            @"(?:من\s*)?(?:ال)?(?:وجه|اوجه|صفحه|صفحات)\s*(\d{1,2})\s*(?:الي|الا|حتي|-+|–|—|~|(?:[»«]\s*)+|(?:[><]\s*)+)\s*(?:ال)?(?:وجه|صفحه)?\s*(\d{1,2})\b");
+        if (faceRangeNum.Success)
+        {
+            int f1 = int.Parse(faceRangeNum.Groups[1].Value, CultureInfo.InvariantCulture);
+            int f2 = int.Parse(faceRangeNum.Groups[2].Value, CultureInfo.InvariantCulture);
+            if (f1 > f2) (f1, f2) = (f2, f1);
+            if (f1 >= 1 && f2 >= f1)
+            {
+                var (fs, fe) = TryResolveSurahFace(surahIdx, f1 - 1, f2 - f1 + 1, false, prevLastVerse);
+                if (fs > 0 && fe >= fs)
+                    return ("", fs, fe);
+            }
+        }
+
+        var faceRangeOrd = Regex.Match(norm,
+            @"(?:من\s*)?(?:ال)?(?:وجه|صفحه)\s+((?:ال)?(?:اول|اولي|ثاني|ثانيه|ثالث|ثالثه|رابع|رابعه|خامس|خامسه|سادس|سادسه|سابع|سابعه|ثامن|ثامنه|تاسع|تاسعه|عاشر|عاشره))\s*(?:الي|الا|حتي|-+|–|—|~)\s*(?:ال)?(?:وجه|صفحه)?\s*((?:ال)?(?:ثاني|ثانيه|ثالث|ثالثه|رابع|رابعه|خامس|خامسه|سادس|سادسه|سابع|سابعه|ثامن|ثامنه|تاسع|تاسعه|عاشر|عاشره|اخير|اخيره))");
+        if (faceRangeOrd.Success)
+        {
+            int f1 = ParseOrdinalZeroBased(faceRangeOrd.Groups[1].Value);
+            string ord2 = faceRangeOrd.Groups[2].Value;
+            if (f1 >= 0)
+            {
+                int f2 = ord2.Contains("اخير")
+                    ? Math.Max(f1, GetSurahPageSpans(surahIdx).Count - 1)
+                    : ParseOrdinalZeroBased(ord2);
+                if (f2 >= f1)
+                {
+                    var (fs, fe) = TryResolveSurahFace(surahIdx, f1, f2 - f1 + 1, false, prevLastVerse);
+                    if (fs > 0 && fe >= fs)
+                        return ("", fs, fe);
+                }
+            }
+        }
+
+        // 2. نطاق الآيات الرقمي
         var rangeMatch = Regex.Match(norm,
             @"(?:من\s*)?(?:ايه\s*|الايه\s*|رقم\s*)?(\d{1,3})\s*(?:الي|الا|حتي|للايه|لايه|(?:[»«]\s*)+|(?:[><]\s*)+|-+|–|—|~|:|ل|لـ|\.{2,})\s*(?:ايه\s*|الايه\s*|رقم\s*)?(\d{1,3})");
         if (rangeMatch.Success)
@@ -1107,16 +1280,23 @@ public static class QuranParser
         }
 
         var descMatch = Regex.Match(norm,
-            @"(نصف|ربع|ثمن|\d+\s*(?:ايات|ايه)|\d*\s*(?:وجهين|وجه|اوجه|صفحتين|صفحه|صفحات|اسطر|سطر|اجزاء|جزء|حزب))");
+            @"(نصف|ربع|ثمن|\d+\s*(?:ايات|ايه)|(?:ثلاثه|ثلاث|اربعه|اربع|خمسه|خمس|سته|ست|\d*)\s*(?:وجهين|وجه|اوجه|صفحتين|صفحه|صفحات|اسطر|سطر|اجزاء|جزء|حزب))");
         if (descMatch.Success)
         {
             string desc = descMatch.Groups[1].Value.Trim();
             if (desc.Contains("وجه") || desc.Contains("صفح"))
             {
                 int fCount = (desc.Contains("وجهين") || desc.Contains("صفحتين")) ? 2 : 1;
-                var numM = Regex.Match(desc, @"^(\d+)");
-                if (numM.Success && int.TryParse(numM.Groups[1].Value, out int parsedC) && parsedC > 0)
-                    fCount = parsedC;
+                if (desc.Contains("ثلاث")) fCount = 3;
+                else if (desc.Contains("اربع")) fCount = 4;
+                else if (desc.Contains("خمس")) fCount = 5;
+                else if (desc.Contains("ست")) fCount = 6;
+                else
+                {
+                    var numM = Regex.Match(desc, @"^(\d+)");
+                    if (numM.Success && int.TryParse(numM.Groups[1].Value, out int parsedC) && parsedC > 0)
+                        fCount = parsedC;
+                }
 
                 var (fs, fe) = TryResolveSurahFace(surahIdx, -1, fCount, false, prevLastVerse);
                 if (fs > 0 && fe >= fs)
@@ -1152,6 +1332,66 @@ public static class QuranParser
         }
 
         return (startV, endV, "");
+    }
+
+    /// <summary>
+    /// فحص ذكي للانتقال بين السور: عدم إكمال السورة السابقة + تكرار سورة مسمّعة + عكس مسار الحفظ + تخطّي سورة أو أكثر.
+    /// </summary>
+    public static string ValidateCrossSurahProgression(
+        int newSurahIdx,
+        int prevSurahIdx,
+        int prevLastVerse,
+        int inferredDirection,
+        HashSet<int>? previouslyRecitedSurahs)
+    {
+        if (newSurahIdx < 0 || newSurahIdx >= Surahs.Length ||
+            prevSurahIdx < 0 || prevSurahIdx >= Surahs.Length ||
+            newSurahIdx == prevSurahIdx)
+            return "";
+
+        var issues = new List<string>();
+        string prevName = Surahs[prevSurahIdx];
+        string newName = Surahs[newSurahIdx];
+        int prevMaxV = VerseCounts[prevSurahIdx];
+
+        // 1. عدم إكمال السورة السابقة
+        if (prevLastVerse > 0 && prevLastVerse < prevMaxV)
+        {
+            issues.Add($"انتقلت إلى سورة {newName} قبل إكمال سورة {prevName} (توقف تسميعك السابق عند آية {prevLastVerse} من {prevMaxV}).");
+        }
+
+        // 2. تكرار سورة سبق تسميعها
+        bool isRepeated = previouslyRecitedSurahs != null && previouslyRecitedSurahs.Contains(newSurahIdx);
+        if (isRepeated)
+        {
+            issues.Add($"سورة {newName} سبق تسميعها في سجل سابق (تأكد أنك لم تكتب المراجعة في خانة التسميع).");
+        }
+
+        // 3. عكس اتجاه الحفظ المعتاد للطالب
+        bool isReversed = (inferredDirection == -1 && newSurahIdx > prevSurahIdx) ||
+                          (inferredDirection == 1 && newSurahIdx < prevSurahIdx);
+        if (isReversed && !isRepeated)
+        {
+            issues.Add($"عكس مسار الحفظ: انتقلت من سورة {prevName} إلى سورة {newName} بخلاف اتجاه حفظك المعتاد.");
+        }
+
+        // 4. تخطّي سورة أو أكثر بين السورتين
+        int diff = Math.Abs(newSurahIdx - prevSurahIdx);
+        if (diff > 1 && !isRepeated)
+        {
+            int lo = Math.Min(newSurahIdx, prevSurahIdx) + 1;
+            int hi = Math.Max(newSurahIdx, prevSurahIdx) - 1;
+            int skippedCount = hi - lo + 1;
+            string skippedLabel = skippedCount == 1
+                ? $"سورة {Surahs[lo]}"
+                : skippedCount <= 3
+                    ? string.Join("، ", Enumerable.Range(lo, skippedCount).Select(i => Surahs[i]))
+                    : $"{skippedCount} سور ({Surahs[lo]} إلى {Surahs[hi]})";
+
+            issues.Add($"تجاوز في ترتيب السور: انتقلت من سورة {prevName} إلى سورة {newName} متجاوزاً {skippedLabel}.");
+        }
+
+        return string.Join("\n", issues);
     }
 
     public static string SummarizeSurahRangeText(string rawText)
@@ -1212,6 +1452,10 @@ public static class QuranParser
 
         if (found.Count == 0)
         {
+            var absPage = TryParseAbsoluteMushafPage(normRaw, 0, 0, "");
+            if (absPage.Segments.Count > 0)
+                return absPage.Segments;
+
             if (normRaw.Contains("جزء") || normRaw.Contains("تيسر")) return segments;
 
             if (studentLastSurahIndex >= 0 && studentLastSurahIndex < Surahs.Length)
@@ -1259,14 +1503,14 @@ public static class QuranParser
                     string afterNextSeg = afterNextStart < afterNextEnd ? string.Join(" ", tokens[afterNextStart..afterNextEnd]) : "";
                     var (_, tailStartV, tailEndV) = ExtractPortionDetails(afterNextSeg, next.SurahIdx, 0);
 
-                    int lo = Math.Min(cur.SurahIdx, next.SurahIdx);
-                    int hi = Math.Max(cur.SurahIdx, next.SurahIdx);
-                    for (int k = lo; k <= hi; k++)
+                    int step = cur.SurahIdx <= next.SurahIdx ? 1 : -1;
+                    for (int k = cur.SurahIdx; ; k += step)
                     {
                         if (k == next.SurahIdx && tailStartV > 0 && tailEndV >= tailStartV)
                             segments.Add(new VerseSegment(k, tailStartV, tailEndV));
                         else
                             segments.Add(new VerseSegment(k, 1, VerseCounts[k]));
+                        if (k == next.SurahIdx) break;
                     }
                     f++;
                     continue;
@@ -1327,7 +1571,13 @@ public static class QuranParser
     }
 
     public static (string FormattedText, int LastSurahIndex, int LastVerse, int VerseCount, string Warning) ParseQuranEntry(
-        string rawText, int studentLastSurahIndex, int studentLastVerse, int formatStyle = 0, bool validateProgression = false)
+        string rawText,
+        int studentLastSurahIndex,
+        int studentLastVerse,
+        int formatStyle = 0,
+        bool validateProgression = false,
+        int printMode = 0,
+        string customTemplate = "")
     {
         string cleanRaw = ArabicHelper.StripDecorations(StripTrailingSummaryTag(rawText));
         if (string.IsNullOrWhiteSpace(cleanRaw))
@@ -1341,7 +1591,7 @@ public static class QuranParser
 
         if (found.Count == 0)
         {
-            var absPage = TryParseAbsoluteMushafPage(normRaw, formatStyle);
+            var absPage = TryParseAbsoluteMushafPage(normRaw, formatStyle, printMode, customTemplate);
             if (!string.IsNullOrEmpty(absPage.FormattedText))
                 return (absPage.FormattedText, absPage.LastSurahIndex, absPage.LastVerse, absPage.VerseCount, "");
 
@@ -1359,7 +1609,7 @@ public static class QuranParser
 
                     int updatedV = (endV > 0 && string.IsNullOrEmpty(warn)) ? Math.Max(endV, studentLastVerse) : studentLastVerse;
                     int count = (startV > 0 && endV >= startV) ? (endV - startV + 1) : 0;
-                    string formatted = FormatSurahRange(studentLastSurahIndex, startV, endV, portion, formatStyle);
+                    string formatted = FormatSurahRange(studentLastSurahIndex, startV, endV, portion, formatStyle, printMode, customTemplate);
                     return (formatted, studentLastSurahIndex, updatedV, count, warn);
                 }
             }
@@ -1381,7 +1631,7 @@ public static class QuranParser
             if (validateProgression && startV > 0)
                 (startV, endV, warn) = ValidateRecitationRange(only.SurahIdx, startV, endV, studentLastSurahIndex, studentLastVerse);
 
-            string formatted = FormatSurahRange(only.SurahIdx, startV, endV, portion, formatStyle);
+            string formatted = FormatSurahRange(only.SurahIdx, startV, endV, portion, formatStyle, printMode, customTemplate);
 
             int newLastV = endV > 0
                 ? (string.IsNullOrEmpty(warn) ? endV : Math.Max(endV, prevVForThis))
@@ -1420,10 +1670,13 @@ public static class QuranParser
 
                     var (tailPortion, tailStartV, tailEndV) = ExtractPortionDetails(afterNextSeg, next.SurahIdx, 0);
                     string rangeStr = $"من {Surahs[cur.SurahIdx]} إلى {Surahs[next.SurahIdx]}";
-                    if (tailStartV > 0 && tailEndV >= tailStartV)
-                        rangeStr += $" ({tailStartV} إلى {tailEndV})";
-                    else if (!string.IsNullOrEmpty(tailPortion))
-                        rangeStr += $" ({tailPortion})";
+                    if (printMode != 1)
+                    {
+                        if (tailStartV > 0 && tailEndV >= tailStartV)
+                            rangeStr += $" ({tailStartV} إلى {tailEndV})";
+                        else if (!string.IsNullOrEmpty(tailPortion))
+                            rangeStr += $" ({tailPortion})";
+                    }
 
                     int lo = Math.Min(cur.SurahIdx, next.SurahIdx);
                     int hi = Math.Max(cur.SurahIdx, next.SurahIdx);
@@ -1464,7 +1717,7 @@ public static class QuranParser
             else if (string.IsNullOrEmpty(portion))
                 totalVerses += VerseCounts[cur.SurahIdx];
 
-            parts.Add(FormatSurahRange(cur.SurahIdx, startV, endV, portion, formatStyle));
+            parts.Add(FormatSurahRange(cur.SurahIdx, startV, endV, portion, formatStyle, printMode, customTemplate));
         }
 
         return (string.Join(" + ", parts), latestSurah, latestVerse, totalVerses, string.Join(" | ", warnings));
@@ -1579,7 +1832,7 @@ public static class CardParser
         if (string.IsNullOrWhiteSpace(clean)) return true;
 
         string norm = ArabicHelper.Normalize(clean);
-        if (Regex.IsMatch(norm, @"^[\.\-\s_=,:;\/\\\(\)\{\}]+$")) return true;
+        if (Regex.IsMatch(norm, @"^[\.\-\s_=,:;\/\\\(\)\{\}!؟?]+$")) return true;
 
         string[] footerPhrases = {
             "كتب الله اجره", "جزاه عنا", "رزقه الله", "الاخلاص والقبول",
@@ -1789,9 +2042,9 @@ public static class CardParser
     {
         if (string.IsNullOrWhiteSpace(val)) return "";
         string s = ArabicHelper.StripDecorations(val);
-        s = Regex.Replace(s, @"^[\.\-\s_•,:|]+$", "");
+        s = Regex.Replace(s, @"^[\.\-\s_•,:|!؟?]+$", "");
         s = s.Replace("السورة (من»»إلى)", "").Replace("السورة (من>>إلى)", "").Trim();
-        s = Regex.Replace(s, @"^[\.\-\s_،,|]+|[\.\-\s_،,|]+$", "").Trim();
+        s = Regex.Replace(s, @"^[\.\-\s_،,|!؟?]+|[\.\-\s_،,|!؟?]+$", "").Trim();
         return string.IsNullOrWhiteSpace(s) ? "" : s;
     }
 
