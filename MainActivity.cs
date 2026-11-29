@@ -579,10 +579,8 @@ public class MainActivity : Activity
                 if (error != null)
                 {
                     NewDialog()
-                        .SetTitle("⚠️ خطأ أثناء استيراد المحادثة")
-                        .SetMessage($"{error.Message}
+                                                .SetMessage($"{error.Message}\n\n{error.GetType().Name}")
 
-{error.GetType().Name}")
                         .SetPositiveButton("حسناً", (s, e) => { })
                         .Show();
                 }
